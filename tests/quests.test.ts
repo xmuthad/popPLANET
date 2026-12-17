@@ -125,14 +125,15 @@ function findMove(engine: PopEngine): { row: number; col: number } | null {
 }
 
 describe('PopEngine 狂热时刻', () => {
-  it('能量满后触发暴走并进入 5 秒狂热，倒计时随 update 减少', () => {
+  it('能量满后触发暴走并进入狂热，倒计时随 update 减少', () => {
     const engine = new PopEngine(frenzyCfg, 7);
     engine.load([1, 1, 2, 3, 4, 5, 6, 7, 8]);
     const first = engine.tap(0, 0)!;
     expect(first.overdrive).toBe(true);
-    expect(engine.frenzyLeft).toBe(5);
+    expect(engine.frenzyLeft).toBe(frenzyCfg.frenzyDuration);
+    expect(engine.frenzyLeft).toBe(8);
     engine.update(2.5);
-    expect(engine.frenzyLeft).toBeCloseTo(2.5);
+    expect(engine.frenzyLeft).toBeCloseTo(frenzyCfg.frenzyDuration - 2.5);
     engine.update(10);
     expect(engine.frenzyLeft).toBe(0);
   });

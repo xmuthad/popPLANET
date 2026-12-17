@@ -569,7 +569,10 @@ console.log(
   `- 幕内大招：总 ${fmt(greedySummary.overdriveAvg, 2)} 次/局` +
   `（每幕 ${greedySummary.overdrivePerAct.map((value) => fmt(value, 2)).join(' / ')}，目标接近 1 / 1 / 1）`,
 );
-console.log(`- 狂热覆盖：${fmt(greedySummary.frenzyShare)}%`);
+console.log(
+  `- 狂热覆盖：${fmt(greedySummary.frenzyShare)}%` +
+  `（每幕大招后 ${timedCfg.frenzyDuration} 秒，目标 25%–40%）`,
+);
 console.log(`- 单局时长：${fmt(greedySummary.secondsAvg)} 秒（目标 110–150 秒）`);
 console.log(
   `- 三幕得分占比：${greedySummary.actShare.map((value) => `${fmt(value, 0)}%`).join(' / ')}` +

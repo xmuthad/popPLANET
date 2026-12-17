@@ -132,7 +132,7 @@ export const DEFAULT_CONFIG: GameConfig = {
   energyPerChain: 2,
   energyGroupBonus: 8,
   maxChain: 12,
-  frenzyDuration: 5,
+  frenzyDuration: 8,
   comboBonusMax: 2,
   energyGainCap: 35,
   overdriveCooldown: 6,

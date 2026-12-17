@@ -26,7 +26,16 @@ export class BubbleView {
   setColor(color: number): void {
     if (color === this.color) return;
     this.color = color;
-    this.sprite.spriteFrame = this.art.bubbles[color] ?? null;
+    const frames = this.art.bubbles;
+    let frame = frames[color] ?? null;
+    let tint = new Color(255, 255, 255, 255);
+    if (!frame) {
+      // 第 6 色暂时没有专属贴图：复用蓝色泡泡染成深靛色，和已有颜色保持区分
+      frame = frames[Math.max(1, frames.length - 2)] ?? null;
+      tint = new Color(200, 80, 255, 255);
+    }
+    this.sprite.spriteFrame = frame;
+    this.sprite.color = tint;
   }
 
   /** 特殊泡泡标记：星星 / 十字 / 彩虹 */
@@ -49,8 +58,13 @@ export class BubbleView {
     }
     const label = this.specialLabel;
     label.node.active = true;
-    label.string = kind === 'star' ? '★' : kind === 'big' ? '＋' : '彩';
-    label.color = kind === 'rainbow' ? new Color(120, 220, 255, 255) : new Color(255, 214, 90, 255);
+    label.string = kind === 'star' ? '★' : kind === 'big' ? '＋' : kind === 'gold' ? '金' : '彩';
+    label.color =
+      kind === 'rainbow'
+        ? new Color(120, 220, 255, 255)
+        : kind === 'gold'
+          ? new Color(255, 236, 140, 255)
+          : new Color(255, 214, 90, 255);
   }
 
   setPosition(x: number, y: number): void {

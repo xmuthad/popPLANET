@@ -39,9 +39,53 @@ describe('WrapMode 无限泡泡纸', () => {
     expect(mode.tap(0)).toBeNull();
   });
 
-  it('默认不限时，update 很久也不会结束', () => {
+  it('60 秒冲刺：时间到后结束', () => {
     const mode = new WrapMode(small, 1);
-    mode.update(1000);
+    expect(mode.remaining).toBe(60);
+    mode.update(30);
+    expect(mode.over).toBe(false);
+    mode.update(31);
+    expect(mode.over).toBe(true);
+    expect(mode.resultTitle).toBe('冲刺结束');
+  });
+
+  it('捏满一张自动换新纸，分数与张数继续累计', () => {
+    const mode = new WrapMode(small, 1);
+    mode.board.cells.fill(1);
+    mode.update(1.5);
+    mode.sheetProgress = mode.sheetTotal - 1;
+    const turn = mode.tap(0)!;
+    expect(turn.wrap?.sheetCleared).toBe(true);
+    expect(turn.wrap?.sheetIndex).toBe(1);
+    expect(turn.wrap?.sheetTime).toBeCloseTo(1.5, 5);
+    expect(mode.sheets).toBe(1);
+    expect(mode.over).toBe(false);
+    expect(mode.score).toBe(10);
+    expect(mode.sheetTimes).toHaveLength(1);
+    expect(mode.fastestSheet).toBeCloseTo(1.5, 5);
+    // 新纸立即铺满，可以继续捏，不用等结算
+    expect(mode.sheetProgress).toBe(0);
+    expect(Array.from(mode.board.cells).every((color) => color > 0)).toBe(true);
+    expect(mode.tap(0)).not.toBeNull();
+    expect(mode.sheets).toBe(1);
+  });
+
+  it('连续完成五张不中断时逐张记录用时，结算能看到第几张、每张多快', () => {
+    const mode = new WrapMode(small, 1);
+    for (let sheet = 1; sheet <= 5; sheet++) {
+      mode.board.cells.fill(1);
+      mode.update(0.5 * sheet);
+      mode.sheetProgress = mode.sheetTotal - 1;
+      const turn = mode.tap(0)!;
+      expect(turn.wrap?.sheetIndex).toBe(sheet);
+      expect(mode.sheets).toBe(sheet);
+      expect(mode.over).toBe(false);
+    }
+    expect(mode.sheetTimes).toHaveLength(5);
+    expect(mode.sheetTimes[4]).toBeCloseTo(2.5, 5);
+    expect(mode.fastestSheet).toBeCloseTo(0.5, 5);
+    expect(mode.resultHint()).toContain('5 张');
+    expect(mode.resultHint()).toContain('每张');
     expect(mode.over).toBe(false);
   });
 
@@ -74,16 +118,13 @@ describe('WrapMode 无限泡泡纸', () => {
     expect(turn.gained).toBe(5 * 10 + 80);
   });
 
-  it('捏满一张后结束，并给出本张用时和最高连击', () => {
+  it('状态栏显示冲刺剩余时间、第几张和本张用时', () => {
     const mode = new WrapMode(small, 1);
-    mode.board.cells.fill(1);
-    mode.sheetProgress = mode.sheetTotal - 1;
-    const turn = mode.tap(0)!;
-    expect(turn.wrap?.sheetCleared).toBe(true);
-    expect(mode.over).toBe(true);
-    expect(mode.resultTitle).toBe('本张完成');
-    expect(mode.resultHint()).toContain('本张用时');
-    expect(mode.resultHint()).toContain('最高连击');
+    mode.update(2.5);
+    const text = mode.status().text;
+    expect(text).toContain('58s');
+    expect(text).toContain('第 1 张');
+    expect(text).toContain('2.5s');
   });
 
   it('窗口内连续捏会累积连击，停顿后重新计数', () => {

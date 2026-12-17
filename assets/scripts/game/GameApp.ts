@@ -16,8 +16,15 @@ import {
 import { ArcadeMode, ArcadeTurn, createArcadeMode } from '../core/arcade';
 import type { MergeMode, ShooterMode, WrapMode, WrapSpecial } from '../core/arcade';
 import { ComboTracker, comboPitchLevel, comboScoreMultiplier, TIMED_COMBO_WINDOW } from '../core/combo';
-import { DEFAULT_CONFIG, GameMode, isPopMode, modeInfo } from '../core/config';
+import { DEFAULT_CONFIG, GameMode, TimedAct, isPopMode, modeInfo, timedActAt } from '../core/config';
 import { PopEngine } from '../core/engine';
+import {
+  Modifier,
+  applyModifier,
+  dailyModifier,
+  modifiersForMode,
+  pickModifierChoices,
+} from '../core/modifiers';
 import { QuestTracker, grantQuestTimeBonus } from '../core/quests';
 import {
   DAILY_GOALS,
@@ -59,6 +66,9 @@ const GUIDE_MODES: readonly GameMode[] = ['timed', 'wrap', 'merge', 'shooter'];
 const KEY_BEST_PREFIX = 'pop.best.';
 const KEY_PLAYS_PREFIX = 'pop.plays.';
 const KEY_DAILY = 'pop.daily.v1';
+/** 泡泡纸的最佳战绩：最快一张、最多张数 */
+const KEY_WRAP_FASTEST = 'pop.wrap.fastest';
+const KEY_WRAP_SHEETS = 'pop.wrap.sheets';
 const NO_SPECIALS: ReadonlyMap<number, WrapSpecial> = new Map();
 
 /** 读取开关，默认开启；存储不可用时也不影响启动 */
@@ -142,6 +152,25 @@ function saveBest(mode: GameMode, score: number): void {
   }
 }
 
+/** 读取一个数值型战绩（秒数或张数）；缺失或异常时按 0 处理 */
+function readNumber(key: string, fallback = 0): number {
+  try {
+    const raw = sys.localStorage.getItem(key);
+    const value = raw === null ? fallback : Number.parseFloat(raw);
+    return Number.isFinite(value) && value > 0 ? value : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveNumber(key: string, value: number): void {
+  try {
+    sys.localStorage.setItem(key, String(value));
+  } catch {
+    // 存储失败只影响下次菜单展示
+  }
+}
+
 /** 游戏入口：搭建界面，把逻辑引擎和显示连起来 */
 @ccclass('GameApp')
 export class GameApp extends Component {
@@ -183,6 +212,16 @@ export class GameApp extends Component {
   /** 是否正在玩今日挑战；它复用限时模式，但使用当天固定种子 */
   private daily = false;
   private dailyState: DailyState = readDailyState();
+  /** 本局选中的词条；null 表示未选（首次搭建界面时的占位局） */
+  private modifier: Modifier | null = null;
+  /** 限时模式当前幕，驱动颜色数、得分倍率与特殊泡泡 */
+  private act: TimedAct | null = null;
+  /** 限时模式已进行的秒数，用作三幕节奏的时间轴 */
+  private elapsed = 0;
+  /** 等待玩家选完词条再开始的模式 */
+  private pendingMode: { mode: GameMode; daily: boolean } | null = null;
+  /** 本局连击倍率上限，随词条变化 */
+  private comboMax = DEFAULT_CONFIG.comboBonusMax;
   /** 切到后台时暂停计时，避免回来直接少一大截时间 */
   private hidden = false;
   /** 各模式首次进入的手势引导是否已经看过 */
@@ -315,18 +354,7 @@ export class GameApp extends Component {
     this.initializing = false;
   }
 
-  /** 消除模式只有限时一种；每日挑战使用当天日期作为固定种子 */
-  private createEngine(mode: GameMode, daily: boolean): PopEngine {
-    const seed = daily ? dailyChallenge().seed : Date.now() >>> 0;
-    return new PopEngine(
-      {
-        ...DEFAULT_CONFIG,
-        timeLimit: modeInfo(mode).timeLimit,
-      },
-      seed,
-    );
-  }
-
+  /** 新开一局：普通模式先选词条，每日挑战使用当天固定词条 */
   private newGame(mode: GameMode = this.mode, daily = this.daily): void {
     if (!this.board || !this.hud) return;
     this.session++;
@@ -340,55 +368,94 @@ export class GameApp extends Component {
     this.timedCombo.reset();
     this.quests.reset();
     this.questBonusGranted = 0;
-    const info = modeInfo(mode);
     this.hud.hideMenu();
     this.hud.hideGameOver();
     this.hud.hideRestartConfirm();
     this.hud.hideCombo();
     this.hud.hideGuide();
+    this.hud.hideModifierChoices();
     this.board.clearAim();
+    this.pendingMode = { mode, daily: this.daily };
+
+    // 首次搭建界面时的占位局不弹选择，等玩家从玩法选择页进入具体模式再弹
+    if (this.initializing) {
+      this.startGame(mode, this.daily, null);
+      return;
+    }
+    if (this.daily) {
+      this.startGame(mode, true, dailyModifier(dailyChallenge().key));
+      return;
+    }
+    const choices = pickModifierChoices(
+      (Date.now() ^ (this.session * 2654435761)) >>> 0,
+      3,
+      modifiersForMode(mode),
+    );
+    this.hud.showModifierChoices(choices, (mod) => {
+      const pending = this.pendingMode;
+      if (!pending) return;
+      this.pendingMode = null;
+      this.startGame(pending.mode, pending.daily, mod);
+    });
+  }
+
+  /** 选完词条后真正开局：把词条折算进配置并创建引擎/解压玩法 */
+  private startGame(mode: GameMode, daily: boolean, mod: Modifier | null): void {
+    const { board, hud } = this;
+    if (!board || !hud) return;
+    this.busy = true;
+    this.introLocked = true;
+    this.queuedTap = -1;
+    this.finished = false;
+    this.modifier = mod;
+    this.act = null;
+    this.elapsed = 0;
+    hud.hideModifierChoices();
+
+    const info = modeInfo(mode);
+    const cfg = applyModifier({ ...DEFAULT_CONFIG, timeLimit: info.timeLimit }, mod);
+    this.comboMax = cfg.comboBonusMax;
 
     if (isPopMode(mode)) {
       this.arcade = null;
-      this.engine = this.createEngine(mode, this.daily);
-      this.hud.setEnergyVisible(true);
-      this.hud.setEnergy(0, this.engine.cfg.energyMax);
-      this.hud.showQuest(this.quests.current, 0);
-      this.hud.setShooterQueue([]);
+      const seed = daily ? dailyChallenge().seed : Date.now() >>> 0;
+      this.engine = new PopEngine(cfg, seed, mod);
+      this.act = timedActAt(0, cfg.colors, cfg.timeLimit);
+      this.engine.setAct(this.act);
+      hud.setEnergyVisible(true);
+      hud.setEnergy(this.engine.energy, this.engine.cfg.energyMax);
+      hud.showQuest(this.quests.current, 0);
+      hud.setShooterQueue([]);
+      hud.setFrenzy(0);
     } else {
       this.engine = null;
-      this.arcade = createArcadeMode(
-        mode,
-        { ...DEFAULT_CONFIG, timeLimit: info.timeLimit },
-        Date.now() >>> 0,
-      );
-      this.hud.setEnergyVisible(false);
-      this.hud.setEnergy(0, 1);
-      this.hud.hideQuest();
-      this.hud.setFrenzy(0);
-      this.hud.setShooterQueue(
-        mode === 'shooter' ? (this.arcade as ShooterMode).nextColors(3) : [],
-      );
+      this.arcade = createArcadeMode(mode, cfg, Date.now() >>> 0, mod);
+      hud.setEnergyVisible(false);
+      hud.setEnergy(0, 1);
+      hud.hideQuest();
+      hud.setFrenzy(0);
+      hud.setShooterQueue(mode === 'shooter' ? (this.arcade as ShooterMode).nextColors(3) : []);
     }
 
-    this.remaining = info.timeLimit;
+    this.remaining = isPopMode(mode) ? cfg.timeLimit : info.timeLimit;
     this.best = this.daily
       ? todayProgress(this.dailyState, dailyChallenge().key).best
       : readBest(mode);
-    this.hud.setDaily(this.daily);
-    this.hud.setMode(mode);
-    this.hud.setScore(0);
-    this.hud.setBest(this.best);
+    hud.setDaily(this.daily);
+    hud.setMode(mode);
+    hud.setScore(0);
+    hud.setBest(this.best);
     this.refreshStatus();
-    this.board.clear();
-    this.board.highlight([]);
-    this.board.setDragMode(mode === 'wrap');
-    this.board.setSpecials(NO_SPECIALS);
+    board.clear();
+    board.highlight([]);
+    board.setDragMode(mode === 'wrap');
+    board.setSpecials(NO_SPECIALS);
     const state = this.engine ? this.engine.board : this.arcade!.board;
-    this.board.sync(state, true);
+    board.sync(state, true);
+    if (mod) hud.showBanner(`${mod.name} · ${mod.desc}`);
 
     const session = this.session;
-    const introDuration = this.board.introDuration;
+    const introDuration = board.introDuration;
     this.scheduleOnce(() => {
       if (session === this.session) {
         this.busy = false;
@@ -400,16 +467,31 @@ export class GameApp extends Component {
     if (!this.initializing) this.maybeShowGuide();
   }
 
-  /** 顶部状态：消除模式显示倒计时，解压玩法用各自的模式文本 */
+  /** 顶部状态：消除模式显示幕次与倒计时，解压玩法用各自的模式文本 */
   private refreshStatus(): void {
-    const { hud, arcade } = this;
+    const { hud, arcade, act } = this;
     if (!hud) return;
     if (arcade) {
       const status = arcade.status();
       hud.setStatus(status.text, status.danger);
       return;
     }
-    hud.setStatus(`${Math.max(0, Math.ceil(this.remaining))}s`, this.remaining <= 10);
+    const prefix = act ? `${act.short} · ` : '';
+    hud.setStatus(`${prefix}${Math.max(0, Math.ceil(this.remaining))}s`, this.remaining <= 10);
+  }
+
+  /** 按已进行时间推进三幕；换幕时更新引擎参数并给出提示 */
+  private syncAct(): void {
+    const { engine, hud } = this;
+    if (!engine || !hud) return;
+    // 时间延长类词条会等比放宽三幕，保持每幕时长接近
+    const next = timedActAt(this.elapsed, engine.cfg.colors, engine.cfg.timeLimit);
+    if (this.act && this.act.index === next.index) return;
+    this.act = next;
+    engine.setAct(next);
+    hud.showBanner(`${next.name} · ${next.hint}`);
+    this.sfx?.play('chain', 0.9);
+    this.haptics.vibrate('medium');
   }
 
   /** 倒计时按真实时间流逝，动画期间也不停表；选择页和结算期间暂停 */
@@ -423,6 +505,11 @@ export class GameApp extends Component {
       return;
     }
     if (hud.confirmOpen) {
+      this.queuedTap = -1;
+      return;
+    }
+    // 选词条期间暂停计时与玩法，选完才真正开始
+    if (hud.modifierOpen) {
       this.queuedTap = -1;
       return;
     }
@@ -453,12 +540,16 @@ export class GameApp extends Component {
         if (!this.busy) hud.setScore(arcade.score);
         this.refreshStatus();
       }
-      // 泡泡纸捏完整张后先播庆祝，再由 playWrapTurn 延迟结算
-      if (arcade.over && this.mode !== 'wrap') this.finishArcade();
+      // 60 秒冲刺结束（泡泡纸不再因为捏完一张而结束）
+      if (arcade.over) this.finishArcade();
       return;
     }
 
     if (!engine || engine.isOver) return;
+
+    // 三幕按真实进行时间推进（任务加时会让第三幕的可用时间变长）
+    this.elapsed += step;
+    this.syncAct();
 
     // 狂热时间只算玩家可操作的时间，动画演出期间冻结，避免大招被动画吃掉
     if (!this.busy) {
@@ -514,7 +605,7 @@ export class GameApp extends Component {
       const didPop = turn.popped.length > 0 || (turn.dropped?.length ?? 0) > 0;
       const combo = turn.combo ?? 1;
       if (didPop) {
-        hud.showCombo(combo, comboScoreMultiplier(combo, DEFAULT_CONFIG.comboBonusMax));
+        hud.showCombo(combo, comboScoreMultiplier(combo, this.comboMax));
       }
       await this.playArcadeTurn(turn, combo);
       return;
@@ -551,6 +642,8 @@ export class GameApp extends Component {
     this.busy = false;
     this.timedCombo.refresh(this.now());
     hud.setEnergy(engine.energy, engine.cfg.energyMax);
+    // 第三幕刷出的特殊泡泡跟着棋盘一起刷新标记
+    board.setSpecials(engine.specials());
 
     // 即时任务：只统计限时模式，完成后按低时间门槛和总上限加时并更新下一个目标
     const completed = this.quests.record({
@@ -602,7 +695,7 @@ export class GameApp extends Component {
   /** 补打动画期间缓存的最后一次点击；限时、合成、射击共用 */
   private pumpQueuedTap(): void {
     const { hud } = this;
-    if (this.finished || this.busy || !hud || hud.menuOpen || hud.confirmOpen) {
+    if (this.finished || this.busy || !hud || hud.menuOpen || hud.confirmOpen || hud.modifierOpen) {
       this.queuedTap = -1;
       return;
     }
@@ -726,13 +819,15 @@ export class GameApp extends Component {
       if (center && this.fx) {
         this.fx.rainbowBurst(center);
         this.fx.shake(10);
-        this.fx.floatText(center, '本张完成！', 48, ACCENT);
+        this.fx.floatText(center, `第 ${info.sheetIndex} 张完成！`, 48, ACCENT);
       }
+      // 捏满一张只庆祝并自动换纸，本局继续累计，直到 60 秒冲刺结束
+      hud.showBanner(`第 ${info.sheetIndex} 张 · ${info.sheetTime.toFixed(1)} 秒 · 继续！`);
       this.sfx?.play('super');
       this.haptics.vibrate('heavy');
-      this.scheduleOnce(() => {
-        if (this.arcade?.over) this.finishArcade();
-      }, 0.65);
+      // 清掉旧纸，下一帧 sync 会把新一张快速弹入
+      board.clear();
+      board.setSpecials(NO_SPECIALS);
     }
   }
 
@@ -849,6 +944,8 @@ export class GameApp extends Component {
     savePlays(this.mode, readPlays(this.mode) + 1);
     this.queuedTap = -1;
     this.board?.clearAim();
+    // 泡泡纸的「最快一张 / 最多张数」在结算时立即落盘，三项最佳成绩都能保留
+    if (this.mode === 'wrap') this.saveWrapRecords();
 
     // 最高分在终局时立即落盘，避免玩家在菜单里直接切模式而丢记录
     let isNew = score > this.best;
@@ -898,7 +995,13 @@ export class GameApp extends Component {
     stars: number,
   ): ResultView {
     let nextGoal: string;
-    if (this.daily) {
+    if (this.mode === 'wrap') {
+      const fastest = readNumber(KEY_WRAP_FASTEST, 0);
+      const sheets = readNumber(KEY_WRAP_SHEETS, 0);
+      nextGoal =
+        `最快 ${fastest > 0 ? `${fastest.toFixed(1)}s` : '—'} · 最多 ${sheets} 张 · ` +
+        `最高 ${this.best.toLocaleString()}`;
+    } else if (this.daily) {
       const next = DAILY_GOALS[stars];
       const gap = this.best > score ? `刷新今日最佳还差 ${(this.best - score).toLocaleString()} 分 · ` : '';
       nextGoal = next ? `${gap}下一颗星 ${next.score.toLocaleString()} 分` : `${gap}今日三星达成！`;
@@ -932,14 +1035,17 @@ export class GameApp extends Component {
         { label: '最大连锁', value: `${engine.bestChain}` },
         { label: '暴走', value: `${engine.overdriveCount} 次` },
         { label: '操作', value: `${engine.moves} 步` },
+        { label: '词条', value: this.modifier?.name ?? '无' },
       ];
     }
     const arcade = this.arcade;
     if (!arcade) return [];
     if (arcade.id === 'wrap') {
       const wrap = arcade as WrapMode;
+      const fastest = wrap.fastestSheet;
       return [
-        { label: '本张用时', value: `${wrap.elapsed.toFixed(1)}s` },
+        { label: '张数', value: `${wrap.sheets} 张` },
+        { label: '最快一张', value: fastest > 0 ? `${fastest.toFixed(1)}s` : '—' },
         { label: '最高连击', value: `${wrap.bestCombo}` },
         { label: '操作', value: `${wrap.count} 次` },
       ];
@@ -981,7 +1087,28 @@ export class GameApp extends Component {
     const best = readBest(mode);
     const plays = readPlays(mode);
     const bestText = best > 0 ? best.toLocaleString() : '—';
+    if (mode === 'wrap') {
+      // 泡泡纸同时展示三项最佳：最快一张、最多张数、最高总分
+      const fastest = readNumber(KEY_WRAP_FASTEST, 0);
+      const sheets = readNumber(KEY_WRAP_SHEETS, 0);
+      const fastestText = fastest > 0 ? `${fastest.toFixed(1)}s` : '—';
+      return `最佳 ${bestText} · 最多 ${sheets} 张 · 最快 ${fastestText}`;
+    }
     return `最佳 ${bestText} · ${plays} 局 · ${masteryOf(plays)}`;
+  }
+
+  /** 结算时刷新泡泡纸的最快一张与最多张数纪录 */
+  private saveWrapRecords(): void {
+    const wrap = this.arcade as WrapMode | null;
+    if (!wrap || wrap.sheetTimes.length === 0) return;
+    const fastest = wrap.fastestSheet;
+    const prevFastest = readNumber(KEY_WRAP_FASTEST, 0);
+    if (fastest > 0 && (prevFastest <= 0 || fastest < prevFastest)) {
+      saveNumber(KEY_WRAP_FASTEST, fastest);
+    }
+    if (wrap.sheets > readNumber(KEY_WRAP_SHEETS, 0)) {
+      saveNumber(KEY_WRAP_SHEETS, wrap.sheets);
+    }
   }
 
   private flushPendingResult(): void {

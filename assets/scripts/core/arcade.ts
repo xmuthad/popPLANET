@@ -1,11 +1,12 @@
 import { Board, findGroup, findGroups, generateBoard } from './board';
 import { COMBO_WINDOW, ComboTracker, comboScoreMultiplier } from './combo';
 import { GameConfig, GameMode } from './config';
+import type { Modifier } from './modifiers';
 import { FallMove, applyGravity, removeCells } from './rules';
 import { Rng } from './rng';
 
-/** 无限泡泡纸的特殊泡泡：星星爆 3×3、大泡爆十字、彩虹消同色 */
-export type WrapSpecial = 'star' | 'big' | 'rainbow';
+/** 特殊泡泡：星星爆 3×3、大泡爆十字、彩虹消同色；金色为限时三幕的额外加分泡泡 */
+export type WrapSpecial = 'star' | 'big' | 'rainbow' | 'gold';
 
 /** 一次捏破在一张纸上的结算信息 */
 export interface WrapTurnInfo {
@@ -13,9 +14,17 @@ export interface WrapTurnInfo {
   /** 本回合使用的连击得分倍率 */
   multiplier: number;
   special?: WrapSpecial;
+  /** 本回合是否捏完一张 */
   sheetCleared: boolean;
+  /** 当前张的进度；捏完时等于总格数 */
   sheetProgress: number;
   sheetTotal: number;
+  /** 第几张：进行中为当前张序号，捏完时为刚完成的张号 */
+  sheetIndex: number;
+  /** 刚完成 / 进行中这张的用时（秒） */
+  sheetTime: number;
+  /** 本局已完成的张数 */
+  sheets: number;
 }
 
 /** 一次操作产生的视觉与得分结果，由渲染层统一播放 */
@@ -41,11 +50,15 @@ export interface ArcadeStatus {
 /** 泡泡纸一次捏破后，凹坑回弹补新泡泡的延迟（秒） */
 export const WRAP_REFILL_DELAY = 0.35;
 
-/** 特殊泡泡的额外得分 */
+/** 无限泡泡纸默认冲刺时长（秒） */
+export const WRAP_SPRINT = 60;
+
+/** 特殊泡泡的额外得分；金色由限时模式单独结算，这里只保留类型完整 */
 const SPECIAL_BONUS: Record<WrapSpecial, number> = {
   star: 30,
   big: 20,
   rainbow: 80,
+  gold: 0,
 };
 
 /** 五种解压玩法共用的模式接口 */
@@ -89,12 +102,14 @@ function neighbor(a: number, b: number, cols: number): boolean {
   return Math.abs(ar - br) + Math.abs(ac - bc) === 1;
 }
 
-/** 无限泡泡纸：按住拖动连续捏，捏破先留凹坑再回弹；捏满一张完成本局 */
+/** 无限泡泡纸：60 秒冲刺，按住拖动连续捏；捏满一张自动换新纸并继续累计 */
 export class WrapMode implements ArcadeMode {
   readonly id: GameMode = 'wrap';
   readonly instant = true;
   readonly board: Board;
   readonly sheetTotal: number;
+  /** 本局冲刺时长（秒），可被「时间延长」类词条改变 */
+  readonly sprint: number;
   score = 0;
   over = false;
   count = 0;
@@ -102,37 +117,72 @@ export class WrapMode implements ArcadeMode {
   combo = 0;
   bestCombo = 0;
   sheetProgress = 0;
+  /** 已完成的整张数量 */
+  sheets = 0;
+  /** 冲刺剩余时间（秒） */
+  remaining: number;
+  /** 每张完成时的用时（秒），按完成顺序记录 */
+  readonly sheetTimes: number[] = [];
+  /** 当前这张已用时（秒） */
+  sheetElapsed = 0;
   private rng: Rng;
   private readonly comboCounter = new ComboTracker();
   /** 正在回弹的凹坑：索引 → 剩余秒数 */
   private readonly pending = new Map<number, number>();
   /** 场上的特殊泡泡 */
   private readonly specialMap = new Map<number, WrapSpecial>();
+  /** 「彩虹工坊」词条：提高回弹出彩虹泡泡的概率 */
+  private readonly rainbowChance: number;
 
-  constructor(private readonly cfg: GameConfig, seed: number) {
+  constructor(private readonly cfg: GameConfig, seed: number, mod: Modifier | null = null) {
     this.rng = new Rng(seed);
     this.board = generateBoard(cfg.rows, cfg.cols, cfg.colors, cfg.minTap, this.rng);
     this.sheetTotal = cfg.rows * cfg.cols;
+    this.sprint = Math.max(15, cfg.wrapSprint || WRAP_SPRINT);
+    this.remaining = this.sprint;
+    this.rainbowChance = Math.max(0, Math.min(100, mod?.rainbowChance ?? 0));
   }
 
   get resultTitle(): string {
-    return '本张完成';
+    return '冲刺结束';
   }
 
   resultHint(): string {
-    return `本张用时 ${this.elapsed.toFixed(1)} 秒 · 最高连击 ${this.bestCombo}`;
+    if (this.sheetTimes.length === 0) {
+      return `本局捏破 ${this.count} 个 · 最高连击 ${this.bestCombo}`;
+    }
+    const shown = this.sheetTimes.slice(0, 5).map((time) => time.toFixed(1));
+    const suffix = this.sheetTimes.length > 5 ? ' …' : '';
+    return `${this.sheets} 张 · 每张 ${shown.join(' / ')}${suffix}s`;
+  }
+
+  /** 最快一张的用时；还没完成过整张时为 0 */
+  get fastestSheet(): number {
+    let fastest = 0;
+    for (const time of this.sheetTimes) {
+      if (fastest === 0 || time < fastest) fastest = time;
+    }
+    return fastest;
   }
 
   status(): ArcadeStatus {
     return {
-      text: `本张 ${this.sheetProgress}/${this.sheetTotal} · 已捏 ${this.count} 个`,
-      danger: false,
+      text:
+        `${Math.ceil(this.remaining)}s · 第 ${this.sheets + 1} 张 ` +
+        `${this.sheetProgress}/${this.sheetTotal} · ${this.sheetElapsed.toFixed(1)}s`,
+      danger: this.remaining <= 10,
     };
   }
 
   update(dt: number): void {
     if (this.over) return;
     this.elapsed += dt;
+    this.sheetElapsed += dt;
+    this.remaining = Math.max(0, this.remaining - dt);
+    if (this.remaining <= 0) {
+      this.over = true;
+      return;
+    }
     if (this.pending.size === 0) return;
     // 不用 [...this.pending]：Cocos 的 ES5 构建会把它编译成 [].concat(map)，
     // 得到的是 Map 本身而不是 [索引, 剩余时间] 条目。
@@ -173,8 +223,16 @@ export class WrapMode implements ArcadeMode {
     const multiplier = comboScoreMultiplier(combo, this.cfg.comboBonusMax);
     const gained = Math.round(base * multiplier);
     this.score += gained;
+
+    // 捏满一张不再结束本局：记录这张用时后立即换新纸，分数与冲刺计时继续累计
     const sheetCleared = this.sheetProgress >= this.sheetTotal;
-    if (sheetCleared) this.over = true;
+    const infoSheetIndex = this.sheets + 1;
+    const infoSheetTime = this.sheetElapsed;
+    if (sheetCleared) {
+      this.sheets++;
+      this.sheetTimes.push(this.sheetElapsed);
+      this.beginSheet();
+    }
 
     return {
       popped,
@@ -186,8 +244,11 @@ export class WrapMode implements ArcadeMode {
         multiplier,
         special,
         sheetCleared,
-        sheetProgress: this.sheetProgress,
+        sheetProgress: sheetCleared ? this.sheetTotal : this.sheetProgress,
         sheetTotal: this.sheetTotal,
+        sheetIndex: infoSheetIndex,
+        sheetTime: infoSheetTime,
+        sheets: this.sheets,
       },
     };
   }
@@ -210,10 +271,25 @@ export class WrapMode implements ArcadeMode {
     this.combo = 0;
     this.bestCombo = 0;
     this.sheetProgress = 0;
+    this.sheets = 0;
+    this.sheetTimes.length = 0;
+    this.sheetElapsed = 0;
+    this.remaining = this.sprint;
     this.over = false;
     this.pending.clear();
     this.specialMap.clear();
     this.comboCounter.reset();
+  }
+
+  /** 换一张新纸：重新铺满泡泡并清掉上一张残留的凹坑与特殊泡泡 */
+  private beginSheet(): void {
+    for (let i = 0; i < this.board.cells.length; i++) {
+      this.board.cells[i] = 1 + this.rng.int(this.cfg.colors);
+    }
+    this.pending.clear();
+    this.specialMap.clear();
+    this.sheetProgress = 0;
+    this.sheetElapsed = 0;
   }
 
   /** 特殊泡泡影响范围；普通泡泡只影响自己 */
@@ -250,6 +326,7 @@ export class WrapMode implements ArcadeMode {
   }
 
   private randomSpecial(): WrapSpecial {
+    if (this.rainbowChance > 0 && this.rng.int(100) < this.rainbowChance) return 'rainbow';
     const kinds: WrapSpecial[] = ['star', 'big', 'rainbow'];
     return kinds[this.rng.int(kinds.length)];
   }
@@ -638,10 +715,15 @@ export class ShooterMode implements ArcadeMode {
   }
 }
 
-export function createArcadeMode(mode: GameMode, cfg: GameConfig, seed: number): ArcadeMode | null {
+export function createArcadeMode(
+  mode: GameMode,
+  cfg: GameConfig,
+  seed: number,
+  mod: Modifier | null = null,
+): ArcadeMode | null {
   switch (mode) {
     case 'wrap':
-      return new WrapMode(cfg, seed);
+      return new WrapMode(cfg, seed, mod);
     case 'merge':
       return new MergeMode(cfg, seed);
     case 'shooter':

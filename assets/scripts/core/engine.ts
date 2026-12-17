@@ -1,7 +1,8 @@
 import { Board, findGroup, generateBoard, hasMove } from './board';
-import { DEFAULT_CONFIG, GameConfig } from './config';
+import { DEFAULT_CONFIG, GameConfig, TimedAct } from './config';
 import {
   FallEvent,
+  FallMove,
   OverdriveEvent,
   PopEvent,
   ReshuffleEvent,
@@ -13,9 +14,24 @@ import {
   scorePop,
 } from './rules';
 import { Rng } from './rng';
+import type { Modifier } from './modifiers';
+import type { WrapSpecial } from './arcade';
 
 export type GameState = 'playing' | 'over';
 export type EndReason = 'time' | 'dead';
+
+/** 当前幕对引擎的影响：颜色数、得分/能量倍率与特殊泡泡 */
+export interface ActEffects {
+  index: 1 | 2 | 3;
+  colors: number;
+  scoreFactor: number;
+  energyFactor: number;
+  spawnSpecial: boolean;
+}
+
+/** 特殊泡泡的额外得分与能量 */
+const SPECIAL_SCORE = 60;
+const SPECIAL_ENERGY = 12;
 
 /** 一次点击的完整结果。视图按 events 顺序播放动画 */
 export interface TurnResult {
@@ -56,12 +72,49 @@ export class PopEngine {
   totalPopped = 0;
   /** 本局达到过的最大连锁数 */
   bestChain = 0;
+  /** 当前幕的节奏参数，由渲染层或模拟脚本按进行时间推进 */
+  act: ActEffects;
   private rng: Rng;
+  /** 本局选中的词条；null 表示未选词条 */
+  private readonly mod: Modifier | null;
+  /** 第三幕等场景刷出的特殊泡泡标记：索引 → 图标类型 */
+  private specialCells = new Map<number, WrapSpecial>();
 
-  constructor(cfg: GameConfig = DEFAULT_CONFIG, seed: number = Date.now() >>> 0) {
+  constructor(
+    cfg: GameConfig = DEFAULT_CONFIG,
+    seed: number = Date.now() >>> 0,
+    mod: Modifier | null = null,
+  ) {
     this.cfg = cfg;
+    this.mod = mod;
     this.rng = new Rng(seed);
     this.board = generateBoard(cfg.rows, cfg.cols, cfg.colors, cfg.minTap, this.rng);
+    this.act = { index: 1, colors: cfg.colors, scoreFactor: 1, energyFactor: 1, spawnSpecial: false };
+    // 「开局蓄能」类词条直接在开局给一部分能量，省掉前几步的热身
+    if (mod?.startEnergyRatio) {
+      this.energy = Math.min(cfg.energyMax, Math.round(cfg.energyMax * mod.startEnergyRatio));
+    }
+  }
+
+  /** 切换当前幕：颜色数、得分/能量倍率与特殊泡泡随之改变 */
+  setAct(act: TimedAct): void {
+    this.act = {
+      index: act.index,
+      colors: act.colors,
+      scoreFactor: act.scoreFactor,
+      energyFactor: act.energyFactor,
+      spawnSpecial: act.spawnSpecial,
+    };
+  }
+
+  /** 供渲染层标记特殊泡泡 */
+  specials(): ReadonlyMap<number, WrapSpecial> {
+    return this.specialCells;
+  }
+
+  /** 测试和调试用：在指定格子放一个特殊泡泡 */
+  setSpecial(index: number, kind: WrapSpecial): void {
+    if (this.board.cells[index] !== 0) this.specialCells.set(index, kind);
   }
 
   groupAt(row: number, col: number): number[] {
@@ -76,8 +129,9 @@ export class PopEngine {
   tap(row: number, col: number, comboMultiplier = 1): TurnResult | null {
     if (this.state !== 'playing') return null;
 
+    const cfg = this.activeCfg();
     const group = findGroup(this.board, row, col);
-    if (group.length < this.cfg.minTap) return null;
+    if (group.length < cfg.minTap) return null;
     const initialCount = group.length;
     // 本回合开始时是否处于狂热；刚触发的暴走从下一回合开始翻倍
     const frenzyActive = this.frenzyLeft > 0;
@@ -88,11 +142,22 @@ export class PopEngine {
     let popped = 0;
     let pending = group;
     let isAuto = false;
+    let specialScore = 0;
+    let specialEnergy = 0;
 
-    while (pending.length > 0 && chain < this.cfg.maxChain) {
+    while (pending.length > 0 && chain < cfg.maxChain) {
       chain++;
+      // 特殊泡泡被捏破时额外给分和能量，然后随本体一起消失
+      const specials = this.takeSpecials(pending);
+      specialScore += specials * SPECIAL_SCORE;
+      specialEnergy += specials * SPECIAL_ENERGY;
+
       removeCells(this.board, pending);
-      const points = scorePop(pending.length, chain, this.cfg, !isAuto);
+      let points = scorePop(pending.length, chain, cfg, !isAuto);
+      // 「巨群猎手」词条只放大玩家点掉的首群，不影响自动连锁
+      if (!isAuto && this.mod?.bigGroupFactor && pending.length >= 5) {
+        points = Math.round(points * this.mod.bigGroupFactor);
+      }
       gained += points;
       popped += pending.length;
       const pop: PopEvent = {
@@ -101,23 +166,25 @@ export class PopEngine {
         chain,
         score: points,
         isAuto,
-        isSuper: chain >= this.cfg.superChain,
+        isSuper: chain >= cfg.superChain,
       };
       events.push(pop);
 
-      const { moves, moved } = applyGravity(this.board, this.cfg, this.rng, false);
+      const { moves, moved } = applyGravity(this.board, cfg, this.rng, false);
+      this.shiftSpecials(moves);
       if (moves.length === 0) break;
 
       const fall: FallEvent = { kind: 'fall', moves };
       events.push(fall);
 
-      pending = findAutoGroups(this.board, this.cfg, moved).flat();
+      pending = findAutoGroups(this.board, cfg, moved).flat();
       isAuto = true;
     }
 
     // 回合末一次性补满，避免中途补充引发连锁雪崩
-    if (this.cfg.refill) {
-      const { moves } = applyGravity(this.board, this.cfg, this.rng, true);
+    if (cfg.refill) {
+      const { moves } = applyGravity(this.board, cfg, this.rng, true);
+      this.shiftSpecials(moves);
       if (moves.length > 0) {
         const last = events[events.length - 1];
         if (last !== undefined && last.kind === 'fall') {
@@ -128,45 +195,63 @@ export class PopEngine {
       }
     }
 
+    gained += specialScore;
+    // 第三幕的双倍只作用于消除得分，暴走奖励是固定奖励，不参与翻倍
+    const baseGained = gained;
+
     // 本局统计：消除数与最大连锁，供结算面板展示
     this.totalPopped += popped;
     this.bestChain = Math.max(this.bestChain, chain);
 
-    // 狂热时刻能量获取翻倍；暴走冷却期间减半，避免连续暴走刷分
+    // 狂热时刻能量获取翻倍；暴走冷却期间减半；第三幕再翻倍；词条再乘一次
     const energyMultiplier =
-      (this.frenzyLeft > 0 ? 2 : 1) * (this.cooldownLeft > 0 ? this.cfg.cooldownEnergyFactor : 1);
+      (this.frenzyLeft > 0 ? 2 : 1) *
+      (this.cooldownLeft > 0 ? cfg.cooldownEnergyFactor : 1) *
+      this.act.energyFactor *
+      (this.mod?.energyFactor ?? 1);
     const rawEnergy =
-      popped * this.cfg.energyPerBubble +
-      Math.max(0, chain - 1) * this.cfg.energyPerChain +
-      Math.max(0, initialCount - 2) * this.cfg.energyGroupBonus;
-    // 单回合能量获取上限：一次超大群或长连锁也不能直接充满
-    const gainedEnergy = Math.min(this.cfg.energyGainCap, Math.round(rawEnergy * energyMultiplier));
-    this.energy = Math.min(this.cfg.energyMax, this.energy + gainedEnergy);
+      popped * cfg.energyPerBubble +
+      Math.max(0, chain - 1) * cfg.energyPerChain +
+      Math.max(0, initialCount - 2) * cfg.energyGroupBonus +
+      specialEnergy;
+    // 单回合能量获取上限随幕同步放大，避免第三幕双倍被旧上限吃掉
+    const energyCap = Math.round(cfg.energyGainCap * Math.max(1, this.act.energyFactor));
+    const gainedEnergy = Math.min(energyCap, Math.round(rawEnergy * energyMultiplier));
+    this.energy = Math.min(cfg.energyMax, this.energy + gainedEnergy);
 
     let blastScore = 0;
     let overdrive = false;
     // 冷却期间即使能量已满也等到冷却结束再触发，保证两次暴走之间至少隔一段可操作时间
-    if (this.energy >= this.cfg.energyMax && this.cooldownLeft <= 0) {
+    if (this.energy >= cfg.energyMax && this.cooldownLeft <= 0) {
       overdrive = true;
       const cells: number[] = [];
       for (let i = 0; i < this.board.cells.length; i++) {
         if (this.board.cells[i] !== 0) cells.push(i);
       }
-      blastScore = cells.length * this.cfg.scorePerBubble;
+      blastScore = cells.length * cfg.scorePerBubble;
       gained += blastScore;
       this.totalPopped += cells.length;
 
       removeCells(this.board, cells);
+      // 暴走会清空棋盘，特殊泡泡标记一并失效
+      this.specialCells.clear();
       const blast: OverdriveEvent = { kind: 'overdrive', cells, score: blastScore };
       events.push(blast);
 
-      const { moves } = applyGravity(this.board, this.cfg, this.rng, true);
+      const { moves } = applyGravity(this.board, cfg, this.rng, true);
       if (moves.length > 0) events.push({ kind: 'fall', moves });
 
       this.energy = 0;
       this.overdriveCount++;
-      this.cooldownLeft = this.cfg.overdriveCooldown;
-      this.frenzyLeft = this.cfg.frenzyDuration;
+      this.cooldownLeft = cfg.overdriveCooldown;
+      this.frenzyLeft = cfg.frenzyDuration;
+    }
+
+    // 第三幕整体得分翻倍，暴走奖励分不参与；「终局爆发」词条在此之上再乘一次
+    const finaleFactor = this.act.index === 3 && this.mod?.finaleFactor ? this.mod.finaleFactor : 1;
+    const actFactor = this.act.scoreFactor * finaleFactor;
+    if (actFactor > 1) {
+      gained += Math.round(baseGained * (actFactor - 1));
     }
 
     // 连击与狂热都体现在最终得分上；事件里保留基础分，供逐条飘字使用
@@ -180,7 +265,7 @@ export class PopEngine {
     this.moves++;
 
     // 持续补充模式下，补满后若仍无点可点，重排棋盘兜底
-    if (this.cfg.refill && ensurePlayable(this.board, this.cfg, this.rng)) {
+    if (cfg.refill && ensurePlayable(this.board, cfg, this.rng)) {
       const cells: number[] = [];
       for (let i = 0; i < this.board.cells.length; i++) {
         if (this.board.cells[i] !== 0) cells.push(i);
@@ -188,9 +273,11 @@ export class PopEngine {
       const reshuffle: ReshuffleEvent = { kind: 'reshuffle', cells };
       events.push(reshuffle);
     }
+    // 第三幕刷新特殊泡泡，给终局多一点爆发机会
+    if (this.act.spawnSpecial) this.spawnSpecial();
 
     // 无补充模式（以及重排失败时）没有可点群就结束，避免引擎卡在 playing
-    if (!hasMove(this.board, this.cfg.minTap)) {
+    if (!hasMove(this.board, cfg.minTap)) {
       this.state = 'over';
       this.endReason = 'dead';
     }
@@ -207,6 +294,46 @@ export class PopEngine {
       chains: Math.max(0, chain - 1),
       scoreMultiplier,
     };
+  }
+
+  /** 当前幕的颜色数可能高于基础配置，补充和重排都按当前幕取色 */
+  private activeCfg(): GameConfig {
+    return this.act.colors === this.cfg.colors ? this.cfg : { ...this.cfg, colors: this.act.colors };
+  }
+
+  /** 取出并统计一组格子里的特殊泡泡数量 */
+  private takeSpecials(cells: number[]): number {
+    let count = 0;
+    for (const cell of cells) {
+      if (this.specialCells.delete(cell)) count++;
+    }
+    return count;
+  }
+
+  /** 下落后把特殊泡泡标记跟着泡泡一起移动；from 为 -1 的新泡泡不继承标记 */
+  private shiftSpecials(moves: FallMove[]): void {
+    if (this.specialCells.size === 0 || moves.length === 0) return;
+    const next = new Map<number, WrapSpecial>();
+    for (const move of moves) {
+      if (move.from < 0) continue;
+      const kind = this.specialCells.get(move.from);
+      if (kind) next.set(move.to, kind);
+    }
+    this.specialCells = next;
+  }
+
+  /** 第三幕按概率刷新特殊泡泡，场上最多同时两个 */
+  private spawnSpecial(): void {
+    if (this.specialCells.size >= 2) return;
+    if (this.rng.int(100) >= 35) return;
+    const cells = this.board.cells;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const index = this.rng.int(cells.length);
+      if (cells[index] !== 0 && !this.specialCells.has(index)) {
+        this.specialCells.set(index, 'gold');
+        return;
+      }
+    }
   }
 
   /** 结束一局：限时模式由渲染层计时器调用 */
@@ -231,6 +358,7 @@ export class PopEngine {
     this.cooldownLeft = 0;
     this.totalPopped = 0;
     this.bestChain = 0;
+    this.specialCells.clear();
   }
 
   /** 直接载入一个局面（测试和调试用） */
@@ -246,6 +374,7 @@ export class PopEngine {
     this.cooldownLeft = 0;
     this.totalPopped = 0;
     this.bestChain = 0;
+    this.specialCells.clear();
   }
 
   /** 每帧推进狂热倒计时与暴走冷却；只由渲染层在未暂停时调用 */

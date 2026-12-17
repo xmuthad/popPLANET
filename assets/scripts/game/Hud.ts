@@ -1,6 +1,7 @@
 import { Button, Color, Graphics, Label, Node, SafeArea, Sprite, Tween, UIOpacity, Vec2, Vec3, Widget, tween } from 'cc';
 import { GameMode, MODES } from '../core/config';
 import { DAILY_GOALS } from '../core/daily';
+import type { Modifier } from '../core/modifiers';
 import type { QuestProgress } from '../core/quests';
 import { ArtSet } from './Art';
 import {
@@ -62,6 +63,8 @@ export class Hud {
   private menu: Node | null = null;
   private help: Node | null = null;
   private restartConfirm: Node | null = null;
+  /** 开局三选一词条面板 */
+  private choices: Node | null = null;
   private shooterQueue: Node | null = null;
   private shooterQueueSprites: Sprite[] = [];
   private currentMode: GameMode = 'timed';
@@ -252,18 +255,23 @@ export class Hud {
 
   /** 任务完成：显示加时和分数奖励，随后自动淡出；未加时时只显示分数 */
   showQuestComplete(seconds: number, score: number): void {
+    const timeText = seconds > 0 ? `+${seconds}s  ` : '';
+    this.showBanner(`目标完成 ${timeText}+${score}`);
+  }
+
+  /** 通用横幅：任务完成、换幕提示、泡泡纸完成一张都复用它 */
+  showBanner(text: string): void {
     const node = this.questToast.node;
     Tween.stopAllByTarget(node);
     Tween.stopAllByTarget(this.questToastOpacity);
     node.active = true;
     node.setPosition(0, 300);
-    node.setScale(1.2, 1.2, 1);
+    node.setScale(1.18, 1.18, 1);
+    this.questToast.string = text;
     this.questToastOpacity.opacity = 255;
-    const timeText = seconds > 0 ? `+${seconds}s  ` : '';
-    this.questToast.string = `目标完成 ${timeText}+${score}`;
-    tween(node).to(0.18, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
-    tween(node).delay(0.8).by(0.5, { position: new Vec3(0, 56, 0) }).start();
-    tween(this.questToastOpacity).delay(0.9).to(0.4, { opacity: 0 }).call(() => {
+    tween(node).to(0.16, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+    tween(node).delay(1.1).by(0.5, { position: new Vec3(0, 56, 0) }).start();
+    tween(this.questToastOpacity).delay(1.2).to(0.4, { opacity: 0 }).call(() => {
       node.active = false;
     }).start();
   }
@@ -417,6 +425,67 @@ export class Hud {
   /** 重新开始确认框是否打开；打开时游戏计时与输入都需要暂停 */
   get confirmOpen(): boolean {
     return this.restartConfirm !== null;
+  }
+
+  /** 词条三选一是否打开；打开时计时与输入都需要暂停 */
+  get modifierOpen(): boolean {
+    return this.choices !== null;
+  }
+
+  /** 开局三选一：卡片纵向排列，点选后立即开局 */
+  showModifierChoices(choices: Modifier[], onPick: (mod: Modifier) => void): void {
+    if (this.choices || this.overlay || this.menu) return;
+    this.hideGuide();
+    this.hideCombo();
+    const overlay = createStretched('modifier-overlay', this.node);
+    overlay.on(Node.EventType.TOUCH_END, () => {}, this);
+    this.addDim(overlay);
+
+    const card = this.panel('modifier-card', overlay, 660, 780, false);
+    align(card, { center: true });
+    card.setScale(0.9, 0.9, 1);
+    const cardOpacity = card.addComponent(UIOpacity);
+    cardOpacity.opacity = 0;
+    tween(cardOpacity).to(0.16, { opacity: 255 }).start();
+    tween(card).to(0.22, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+
+    const title = createLabel('modifier-title', card, '选择本局词条', 38, INK);
+    title.node.setPosition(0, 320);
+    addTextShadow(title, new Color(255, 255, 255, 170), new Vec2(0, -3), 0);
+    const sub = createLabel('modifier-sub', card, '三选一 · 本局生效', 22, INK_SOFT);
+    sub.node.setPosition(0, 276);
+
+    choices.slice(0, 3).forEach((mod, index) => {
+      const button = createButton(`modifier-${mod.id}`, card, 580, 150, '', 26, CARD, INK, this.art.panel);
+      button.setPosition(0, 150 - index * 170);
+      const name = createLabel('modifier-name', button, mod.name, 28, INK);
+      name.node.setPosition(0, 36);
+      const desc = createLabel('modifier-desc', button, mod.desc, 20, INK_SOFT);
+      desc.node.setPosition(0, -20);
+      button.on(
+        Button.EventType.CLICK,
+        () => {
+          this.hideModifierChoices();
+          onPick(mod);
+        },
+        this,
+      );
+    });
+
+    const tip = createLabel('modifier-tip', card, '每日挑战使用固定词条，普通模式每局随机', 19, INK_SOFT);
+    tip.node.setPosition(0, -300);
+
+    this.choices = overlay;
+    this.modeButton.active = false;
+    this.restartButton.active = false;
+  }
+
+  hideModifierChoices(): void {
+    if (!this.choices) return;
+    this.choices.destroy();
+    this.choices = null;
+    this.modeButton.active = true;
+    this.restartButton.active = true;
   }
 
   /** 分数大于 0 时先确认，避免误触清掉本局成绩 */
@@ -832,6 +901,12 @@ export class Hud {
 
     const tip = createLabel('help-tip', card, '任务完成后可加时；每局结束会显示下一目标', 20, INK_SOFT);
     tip.node.setPosition(0, -92);
+    const actTip = createLabel('help-act', card, '限时三幕：40 秒热身 → 40 秒加压 → 40 秒双倍终局', 19, INK_SOFT);
+    actTip.node.setPosition(0, -140);
+    const modTip = createLabel('help-mod', card, '每局开局三选一词条，每日挑战固定词条', 19, INK_SOFT);
+    modTip.node.setPosition(0, -182);
+    const goldTip = createLabel('help-gold', card, '限时第三幕刷新金色泡泡，点掉额外加分', 19, INK_SOFT);
+    goldTip.node.setPosition(0, -224);
 
     const close = createButton('help-close', card, 220, 68, '知道了', 26, ACCENT, CARD, this.art.panelAccent);
     close.setPosition(0, -306);

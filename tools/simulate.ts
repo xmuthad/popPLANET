@@ -11,15 +11,18 @@ import {
   timedActAt,
 } from '../assets/scripts/core/config';
 import { PopEngine, TurnResult } from '../assets/scripts/core/engine';
-import { MODIFIERS, applyModifier } from '../assets/scripts/core/modifiers';
+import { MODIFIERS, Modifier, applyModifier, dailyModifier } from '../assets/scripts/core/modifiers';
 import { QuestTracker, grantQuestTimeBonus } from '../assets/scripts/core/quests';
 import { Rng } from '../assets/scripts/core/rng';
+import { dateKey } from '../assets/scripts/core/daily';
 
 type Strategy = 'greedy' | 'random';
 
 interface Variant {
   name: string;
   cfg: GameConfig;
+  /** 本行使用的词条；null 表示无词条 */
+  mod?: Modifier | null;
 }
 
 interface TimedRecord {
@@ -43,6 +46,8 @@ interface TimedRecord {
   timeBonus: number;
   /** 三幕各自的得分，用于检查终局高潮是否成立 */
   actScores: [number, number, number];
+  /** 三幕各自触发的幕内大招次数 */
+  actOverdrives: [number, number, number];
   ending: 'time' | 'dead' | 'unfinished';
 }
 
@@ -55,6 +60,8 @@ interface Summary {
   blastShare: number;
   leftoverAvg: number;
   overdriveAvg: number;
+  /** 每幕平均大招次数，正常情况下应接近 1 / 1 / 1 */
+  overdrivePerAct: [number, number, number];
   secondsAvg: number;
   frenzyShare: number;
   bigWaitP50: number;
@@ -130,6 +137,7 @@ function playOne(engine: PopEngine, strategy: Strategy, rng: Rng): TimedRecord {
   let bigStart: number | null = quests.current.spec.id === 'big' ? 0 : null;
   const actScores: [number, number, number] = [0, 0, 0];
   engine.setAct(timedActAt(0, cfg.colors, cfg.timeLimit));
+  let actKey = '1';
 
   while (engine.state === 'playing' && taps < MAX_TAPS && remaining > 0) {
     // 1. 玩家观察/决策时间：狂热与暴走冷却随时间推进
@@ -141,8 +149,21 @@ function playOne(engine: PopEngine, strategy: Strategy, rng: Rng): TimedRecord {
     remaining = Math.max(0, remaining - actionTime);
     if (remaining <= 0) break;
 
-    // 2. 按已进行时间推进三幕：颜色数、双倍得分/能量与特殊泡泡
+    // 2. 推进三幕：换幕时若上一幕还没放大招，自动补一发保证每幕都有高潮
     const act = timedActAt(elapsed, cfg.colors, cfg.timeLimit);
+    const nextKey = `${act.index}${act.overtime ? 'o' : ''}`;
+    if (nextKey !== actKey) {
+      const prevIndex = Number(actKey[0]) as 1 | 2 | 3;
+      if (engine.actOverdrives[prevIndex - 1] === 0) {
+        const forced = engine.forceOverdrive(prevIndex);
+        if (forced) {
+          actScores[prevIndex - 1] += forced.score;
+          blastScore += forced.blastScore;
+          popped += forced.popped;
+        }
+      }
+      actKey = nextKey;
+    }
     engine.setAct(act);
     const actIndex = act.index;
 
@@ -221,6 +242,16 @@ function playOne(engine: PopEngine, strategy: Strategy, rng: Rng): TimedRecord {
     }
   }
 
+  // 收尾：第三幕结束仍未蓄满能量时，补一发幕内大招再结算
+  if (engine.act.index === 3 && engine.actOverdrives[2] === 0) {
+    const forced = engine.forceOverdrive(3);
+    if (forced) {
+      actScores[2] += forced.score;
+      blastScore += forced.blastScore;
+      popped += forced.popped;
+    }
+  }
+
   let leftover = 0;
   for (let i = 0; i < engine.board.cells.length; i++) {
     if (engine.board.cells[i] !== 0) leftover++;
@@ -244,6 +275,7 @@ function playOne(engine: PopEngine, strategy: Strategy, rng: Rng): TimedRecord {
     questsDone,
     timeBonus: questBonus,
     actScores,
+    actOverdrives: [...engine.actOverdrives] as [number, number, number],
     ending,
   };
 }
@@ -254,11 +286,11 @@ function percentile(sorted: number[], p: number): number {
   return sorted[idx];
 }
 
-function simulate(variant: Variant, strategy: Strategy): Summary {
+function simulate(variant: Variant, strategy: Strategy, games = GAMES): Summary {
   const records: TimedRecord[] = [];
   const rng = new Rng(strategy === 'greedy' ? 1 : 2024);
-  for (let seed = 1; seed <= GAMES; seed++) {
-    const engine = new PopEngine(variant.cfg, seed * 7919);
+  for (let seed = 1; seed <= games; seed++) {
+    const engine = new PopEngine(variant.cfg, seed * 7919, variant.mod ?? null);
     records.push(playOne(engine, strategy, rng));
   }
 
@@ -290,6 +322,11 @@ function simulate(variant: Variant, strategy: Strategy): Summary {
     blastShare: totalScore > 0 ? (100 * sum((r) => r.blastScore)) / totalScore : 0,
     leftoverAvg: sum((r) => r.leftover) / records.length,
     overdriveAvg: totalOverdrives / records.length,
+    overdrivePerAct: [
+      sum((r) => r.actOverdrives[0]) / records.length,
+      sum((r) => r.actOverdrives[1]) / records.length,
+      sum((r) => r.actOverdrives[2]) / records.length,
+    ],
     secondsAvg: sum((r) => r.seconds) / records.length,
     frenzyShare: totalAction > 0 ? (100 * sum((r) => r.frenzySeconds)) / totalAction : 0,
     bigWaitP50: percentile(waits, 0.5),
@@ -314,10 +351,24 @@ function simulate(variant: Variant, strategy: Strategy): Summary {
 const pct = (part: number, total: number): string => `${((100 * part) / total).toFixed(0)}%`;
 const fmt = (value: number, digits = 1): string => value.toFixed(digits);
 
+function rowFor(name: string, s: Summary): string {
+  const waitText = s.bigWaitCount > 0 ? `${s.bigWaitP50}/${s.bigWaitP90} 步` : '—';
+  const actText = s.actShare.map((value) => value.toFixed(0)).join(' / ');
+  const overdriveText =
+    `${fmt(s.overdriveAvg, 2)}（${s.overdrivePerAct.map((value) => fmt(value, 1)).join(' / ')}）`;
+  return (
+    `| ${name} | ${fmt(s.tapsAvg)} / ${s.tapsP50} | ${fmt(s.secondsAvg)} 秒 | ` +
+    `${fmt(s.scoreAvg, 0)} / ${s.scoreP50} | ${overdriveText} | ` +
+    `${fmt(s.blastShare)}% | ${fmt(s.frenzyShare)}% | ${actText}% | ${waitText} | ` +
+    `${fmt(s.questsDone)} / +${fmt(s.timeBonus)}s | ` +
+    `${pct(s.endings.time, s.games)} 时间到 | ${fmt(s.poppedPerTap)} |`
+  );
+}
+
 function printTable(strategy: Strategy): Summary {
   console.log(`\n### 策略：${strategy === 'greedy' ? '贪心（每次点最大群）' : '随机（模拟普通玩家）'}\n`);
   console.log(
-    '| 模式 | 步数 均值/中位 | 真实时长 | 得分 均值/中位 | 暴走次数 | 暴走得分占比 | ' +
+    '| 模式 | 步数 均值/中位 | 真实时长 | 得分 均值/中位 | 暴走 总（第1/2/3幕） | 暴走得分占比 | ' +
     '狂热覆盖 | 三幕得分占比 | big 等待 p50/p90 | 任务/加时 | 结束原因 | 消除/步 |',
   );
   console.log('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
@@ -326,15 +377,7 @@ function printTable(strategy: Strategy): Summary {
   for (const variant of variants) {
     const s = simulate(variant, strategy);
     last = s;
-    const waitText = s.bigWaitCount > 0 ? `${s.bigWaitP50}/${s.bigWaitP90} 步` : '—';
-    const actText = s.actShare.map((value) => value.toFixed(0)).join(' / ');
-    console.log(
-      `| ${variant.name} | ${fmt(s.tapsAvg)} / ${s.tapsP50} | ${fmt(s.secondsAvg)} 秒 | ` +
-      `${fmt(s.scoreAvg, 0)} / ${s.scoreP50} | ${fmt(s.overdriveAvg, 2)} | ` +
-      `${fmt(s.blastShare)}% | ${fmt(s.frenzyShare)}% | ${actText}% | ${waitText} | ` +
-      `${fmt(s.questsDone)} / +${fmt(s.timeBonus)}s | ` +
-      `${pct(s.endings.time, s.games)} 时间到 | ${fmt(s.poppedPerTap)} |`,
-    );
+    console.log(rowFor(variant.name, s));
   }
   return last!;
 }
@@ -350,7 +393,11 @@ console.log(
   `狂热 ${timedCfg.frenzyDuration}s`,
 );
 console.log(
-  `三幕结构：0–40s 五色热身 / 40–80s 第六色加压 / 80–120s 得分能量双倍 + 特殊泡泡`,
+  `三幕结构：0–40s 五色热身 / 40–80s 第六色加压 / 80–120s 得分能量双倍 + 特殊泡泡；` +
+  `超过 120s 进入补时，补时按普通倍率结算`,
+);
+console.log(
+  `幕内大招：每幕开始重置能量，每幕最多一次；能量满时触发，换幕时仍未满则自动补发`,
 );
 console.log(
   `任务加时：剩余 <${timedCfg.questBonusThreshold}s 才加时，单局最多 +${timedCfg.questBonusCap}s；` +
@@ -368,7 +415,7 @@ printTable('random');
 function printModifiers(): void {
   const games = 80;
   console.log(`\n### 词条抽样（贪心策略，每词条 ${games} 局）\n`);
-  console.log('| 词条 | 得分 均值 | 暴走次数 | 狂热覆盖 | 三幕得分占比 | 说明 |');
+  console.log('| 词条 | 得分 均值 | 暴走 总（第1/2/3幕） | 狂热覆盖 | 三幕得分占比 | 说明 |');
   console.log('| --- | --- | --- | --- | --- | --- |');
   const rng = new Rng(6);
   for (const mod of MODIFIERS) {
@@ -380,6 +427,9 @@ function printModifiers(): void {
     }
     const total = records.reduce((acc, r) => acc + r.score, 0);
     const overdrives = records.reduce((acc, r) => acc + r.overdrives, 0) / games;
+    const perAct = [0, 1, 2].map(
+      (i) => records.reduce((acc, r) => acc + r.actOverdrives[i as 0 | 1 | 2], 0) / games,
+    );
     const action = records.reduce((acc, r) => acc + r.actionSeconds, 0);
     const frenzy = records.reduce((acc, r) => acc + r.frenzySeconds, 0);
     const actTotals = [0, 1, 2].map((i) =>
@@ -387,7 +437,8 @@ function printModifiers(): void {
     );
     const actSum = actTotals.reduce((a, b) => a + b, 0) || 1;
     console.log(
-      `| ${mod.name} | ${fmt(total / games, 0)} | ${fmt(overdrives, 2)} | ` +
+      `| ${mod.name} | ${fmt(total / games, 0)} | ` +
+      `${fmt(overdrives, 2)}（${perAct.map((value) => fmt(value, 1)).join(' / ')}） | ` +
       `${fmt(action > 0 ? (100 * frenzy) / action : 0)}% | ` +
       `${actTotals.map((v) => fmt((100 * v) / actSum, 0)).join(' / ')}% | ${mod.desc} |`,
     );
@@ -395,6 +446,26 @@ function printModifiers(): void {
 }
 
 printModifiers();
+
+/** 每日挑战：同一天所有玩家使用同一个固定词条，单独抽一局验证三幕与大招节奏 */
+function printDaily(): void {
+  const key = dateKey();
+  const mod = dailyModifier(key);
+  console.log(`\n### 每日挑战（${key} 固定词条：${mod.name}）\n`);
+  console.log('| 策略 | 得分 均值 | 暴走 总（第1/2/3幕） | 三幕得分占比 | 单局时长 |');
+  console.log('| --- | --- | --- | --- | --- |');
+  for (const strategy of ['greedy', 'random'] as Strategy[]) {
+    const s = simulate({ name: `daily-${strategy}`, cfg: applyModifier(timedCfg, mod), mod }, strategy);
+    const overdriveText =
+      `${fmt(s.overdriveAvg, 2)}（${s.overdrivePerAct.map((value) => fmt(value, 1)).join(' / ')}）`;
+    console.log(
+      `| ${strategy === 'greedy' ? '贪心' : '随机'} | ${fmt(s.scoreAvg, 0)} | ${overdriveText} | ` +
+      `${s.actShare.map((value) => `${fmt(value, 0)}%`).join(' / ')} | ${fmt(s.secondsAvg)} 秒 |`,
+    );
+  }
+}
+
+printDaily();
 
 /** 解压玩法抽样：用简单策略跑一局，验证模式能推进、有得分、能结束 */
 function playArcade(
@@ -494,14 +565,28 @@ function printArcade(): { sheets: number; fastest: number } {
 const wrapSummary = printArcade();
 
 console.log('\n### 验收参考（贪心策略，本轮数值）');
-console.log(`- 暴走：${fmt(greedySummary.overdriveAvg, 2)} 次/局（三幕结构下允许偏离旧版 4–6 次）`);
+console.log(
+  `- 幕内大招：总 ${fmt(greedySummary.overdriveAvg, 2)} 次/局` +
+  `（每幕 ${greedySummary.overdrivePerAct.map((value) => fmt(value, 2)).join(' / ')}，目标接近 1 / 1 / 1）`,
+);
 console.log(`- 狂热覆盖：${fmt(greedySummary.frenzyShare)}%`);
-console.log(`- 单局时长：${fmt(greedySummary.secondsAvg)} 秒`);
+console.log(`- 单局时长：${fmt(greedySummary.secondsAvg)} 秒（目标 110–150 秒）`);
 console.log(
   `- 三幕得分占比：${greedySummary.actShare.map((value) => `${fmt(value, 0)}%`).join(' / ')}` +
-  `（第三幕目标约 35%–50%，任务加时的补时会略抬高占比）`,
+  `（第三幕目标 35%–50%，补时按普通倍率结算）`,
 );
 console.log(`- big 任务等待 p90：${greedySummary.bigWaitP90} 步`);
+
+// 大招保底：把能量上限调高到无法靠充能触发，验证换幕时仍会自动补发
+const fallback = simulate(
+  { name: '大招保底', cfg: { ...timedCfg, energyMax: 5000 } },
+  'greedy',
+  60,
+);
+console.log(
+  `- 大招保底（能量上限 5000，无法靠充能触发）：每幕 ` +
+  `${fallback.overdrivePerAct.map((value) => fmt(value, 2)).join(' / ')} 次/局`,
+);
 console.log(
   `- 泡泡纸：${fmt(wrapSummary.sheets)} 张/局，最快一张 ${fmt(wrapSummary.fastest)} 秒` +
   `（60 秒冲刺，捏满一张自动换纸）`,

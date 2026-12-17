@@ -85,6 +85,8 @@ export class Hud {
   private questToastOpacity!: UIOpacity;
   private frenzyLabel!: Label;
   private frenzyOpacity!: UIOpacity;
+  /** 狂热标签前缀：普通暴走是「狂热双倍」，幕内大招显示「第 N 幕大招」 */
+  private frenzyPrefix = '狂热双倍';
   /** 分数滚动的中间值，避免数字瞬间跳变 */
   private readonly scoreValue = { v: 0 };
   /** 当前正在滚向的目标分，避免每帧重复启动滚动 */
@@ -287,7 +289,7 @@ export class Hud {
       return;
     }
     this.frenzyLabel.node.active = true;
-    this.frenzyLabel.string = `狂热双倍 ${left.toFixed(1)}s`;
+    this.frenzyLabel.string = `${this.frenzyPrefix} ${left.toFixed(1)}s`;
     this.frenzyLabel.color = ACCENT;
     this.frenzyOpacity.opacity = 255;
     // 最后两秒闪烁，提示窗口快结束
@@ -297,12 +299,13 @@ export class Hud {
   }
 
   /** 暴走刚触发时的全屏提示，随后由倒计时标签接管 */
-  showFrenzyStart(duration: number): void {
+  showFrenzyStart(duration: number, label = '狂热双倍'): void {
     const node = this.frenzyLabel.node;
     Tween.stopAllByTarget(node);
     node.active = true;
     node.setScale(1.45, 1.45, 1);
-    this.frenzyLabel.string = `狂热时刻 ${duration}s · 得分双倍`;
+    this.frenzyPrefix = label;
+    this.frenzyLabel.string = `${label} ${duration}s · 得分双倍`;
     tween(node).to(0.22, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
   }
 

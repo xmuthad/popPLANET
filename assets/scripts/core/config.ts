@@ -164,6 +164,8 @@ export interface TimedAct {
   energyFactor: number;
   /** 本幕是否刷新特殊泡泡 */
   spawnSpecial: boolean;
+  /** 是否处于任务补时阶段：补时不再享受第三幕双倍得分 */
+  overtime: boolean;
   /** 开场提示语 */
   hint: string;
 }
@@ -234,17 +236,20 @@ export function timedActAt(
   const scale = totalSeconds > 0 ? totalSeconds / DEFAULT_CONFIG.timeLimit : 1;
   const firstEnd = 40 * scale;
   const secondEnd = 80 * scale;
+  // 超过本局基础时长后进入补时：补时只结算普通倍率，避免任务加时把分数全堆到第三幕
+  const overtime = elapsed >= totalSeconds;
   const spec = ACT_SPECS[elapsed < firstEnd ? 0 : elapsed < secondEnd ? 1 : 2];
   return {
     index: spec.index,
-    name: spec.name,
-    short: spec.short,
+    name: overtime ? '加时赛' : spec.name,
+    short: overtime ? '加时赛' : spec.short,
     start: spec.start * scale,
     end: spec.end * scale,
     colors: Math.min(ACT_COLOR_CAP, baseColors + spec.addColors),
-    scoreFactor: spec.scoreFactor,
-    energyFactor: spec.energyFactor,
+    scoreFactor: overtime ? 1 : spec.scoreFactor,
+    energyFactor: overtime ? 1 : spec.energyFactor,
     spawnSpecial: spec.spawnSpecial,
-    hint: spec.hint,
+    overtime,
+    hint: overtime ? '补时阶段：得分不再双倍，冲刺收尾' : spec.hint,
   };
 }

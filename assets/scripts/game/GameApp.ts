@@ -220,6 +220,8 @@ export class GameApp extends Component {
   private elapsed = 0;
   /** 等待玩家选完词条再开始的模式 */
   private pendingMode: { mode: GameMode; daily: boolean } | null = null;
+  /** 上一幕结束时挂起的幕内大招（等当前演出播完再补发） */
+  private pendingUltimate: 1 | 2 | 3 | null = null;
   /** 本局连击倍率上限，随词条变化 */
   private comboMax = DEFAULT_CONFIG.comboBonusMax;
   /** 切到后台时暂停计时，避免回来直接少一大截时间 */
@@ -410,6 +412,7 @@ export class GameApp extends Component {
     this.modifier = mod;
     this.act = null;
     this.elapsed = 0;
+    this.pendingUltimate = null;
     hud.hideModifierChoices();
 
     const info = modeInfo(mode);
@@ -480,18 +483,52 @@ export class GameApp extends Component {
     hud.setStatus(`${prefix}${Math.max(0, Math.ceil(this.remaining))}s`, this.remaining <= 10);
   }
 
-  /** 按已进行时间推进三幕；换幕时更新引擎参数并给出提示 */
+  /** 按已进行时间推进三幕；换幕时补发上一幕大招并更新引擎参数 */
   private syncAct(): void {
     const { engine, hud } = this;
     if (!engine || !hud) return;
-    // 时间延长类词条会等比放宽三幕，保持每幕时长接近
+    // 时间延长类词条会等比放宽三幕，保持每幕时长接近；补时阶段单独成一档
     const next = timedActAt(this.elapsed, engine.cfg.colors, engine.cfg.timeLimit);
-    if (this.act && this.act.index === next.index) return;
+    const keyOf = (act: TimedAct): string => `${act.index}${act.overtime ? 'o' : ''}`;
+    if (this.act && keyOf(this.act) === keyOf(next)) return;
+
+    // 上一幕结束时能量还没满：记下来，等当前演出结束后补一发幕内大招
+    if (this.act) this.pendingUltimate = this.act.index;
+
     this.act = next;
     engine.setAct(next);
+    hud.setEnergy(engine.energy, engine.cfg.energyMax);
     hud.showBanner(`${next.name} · ${next.hint}`);
     this.sfx?.play('chain', 0.9);
     this.haptics.vibrate('medium');
+    this.refreshStatus();
+  }
+
+  /** 补发上一幕的幕内大招 */
+  private flushPendingUltimate(): void {
+    const actIndex = this.pendingUltimate;
+    this.pendingUltimate = null;
+    if (actIndex === null) return;
+    this.triggerActUltimate(actIndex);
+  }
+
+  /** 幕内大招：清屏、结算分数，并在 HUD 与音效上明确这是本幕的计划内大招 */
+  private triggerActUltimate(actIndex: 1 | 2 | 3): void {
+    const { engine, hud, board } = this;
+    if (!engine || !hud) return;
+    const forced = engine.forceOverdrive(actIndex);
+    if (!forced) return;
+    hud.showBanner(`第${actIndex}幕 幕内大招！`);
+    hud.setEnergy(0, engine.cfg.energyMax);
+    hud.setScore(engine.score);
+    hud.showFrenzyStart(engine.cfg.frenzyDuration, `第${actIndex}幕大招`);
+    board?.sync(engine.board, true);
+    board?.setSpecials(engine.specials());
+    this.fx?.overdriveBurst(new Vec3(0, 0, 0));
+    this.fx?.shake(14);
+    this.fx?.floatText(new Vec3(0, 0, 0), '幕内大招！', 56, ACCENT);
+    this.sfx?.play('super');
+    this.haptics.vibrate('heavy');
   }
 
   /** 倒计时按真实时间流逝，动画期间也不停表；选择页和结算期间暂停 */
@@ -547,7 +584,10 @@ export class GameApp extends Component {
 
     if (!engine || engine.isOver) return;
 
-    // 三幕按真实进行时间推进（任务加时会让第三幕的可用时间变长）
+    // 换幕时挂起的补发大招：等动画结束再放，避免和上一回合的演出打架
+    if (!this.busy && this.pendingUltimate !== null) this.flushPendingUltimate();
+
+    // 三幕按真实进行时间推进（任务加时进入补时，补时不再双倍）
     this.elapsed += step;
     this.syncAct();
 
@@ -565,6 +605,8 @@ export class GameApp extends Component {
     this.refreshStatus();
     // 动画期间先不结束：这一回合的任务可能奖励加时，等结算后再判断
     if (this.remaining <= 0 && !this.busy) {
+      // 第三幕结束仍未蓄满能量时，结算前补一发幕内大招
+      this.flushPendingUltimate();
       engine.endRun('time');
       this.showRunResult(engine.score, `本局消除 ${engine.totalPopped} 个`, '时间到');
     }
@@ -668,7 +710,12 @@ export class GameApp extends Component {
     }
     hud.showQuest(this.quests.current, this.maxGroupSize());
     hud.setScore(engine.score);
-    if (result.overdrive) hud.showFrenzyStart(engine.cfg.frenzyDuration);
+    if (result.overdrive) {
+      hud.showFrenzyStart(
+        engine.cfg.frenzyDuration,
+        `第${this.act?.index ?? 1}幕大招`,
+      );
+    }
     this.refreshStatus();
 
     // 无棋可走优先按「结束」处理；否则检查动画期间耗尽的时间是否被任务加时救回

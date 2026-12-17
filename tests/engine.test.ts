@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { hasMove } from '../assets/scripts/core/board';
-import { DEFAULT_CONFIG, GameConfig } from '../assets/scripts/core/config';
+import { DEFAULT_CONFIG, GameConfig, timedActAt } from '../assets/scripts/core/config';
 import { PopEngine } from '../assets/scripts/core/engine';
 
 /** 3×3 精确局面的测试配置：关闭补充和暴走，保持结果可断言 */
@@ -194,18 +194,37 @@ describe('PopEngine 能量与暴走', () => {
     expect(result.events[index + 1].kind).toBe('fall');
   });
 
-  it('暴走后能量清零并可以再次充能', () => {
+  it('同一幕内最多触发一次大招', () => {
     const engine = makeEngine([1, 1, 2, 3, 4, 5, 6, 7, 8], blastCfg);
     engine.tap(0, 0);
-    // 冷却结束后才能再次暴走；冷却期间能量获取减半
+    expect(engine.overdriveCount).toBe(1);
+    expect(engine.actOverdrives).toEqual([1, 0, 0]);
+
+    // 同一幕内即使能量再次充满，也不会触发第二发
     engine.update(engine.cfg.overdriveCooldown);
+    engine.energy = engine.cfg.energyMax;
+    engine.cooldownLeft = 0;
     let best: number[] = [];
     for (let i = 0; i < engine.board.cells.length; i++) {
       const group = engine.groupAt((i / 3) | 0, i % 3);
       if (group.length > best.length) best = group;
     }
-    engine.tap((best[0] / 3) | 0, best[0] % 3);
-    expect(engine.overdriveCount).toBe(2);
+    const second = engine.tap((best[0] / 3) | 0, best[0] % 3)!;
+    expect(second.overdrive).toBe(false);
+    expect(engine.overdriveCount).toBe(1);
+    expect(engine.energy).toBe(0);
+  });
+
+  it('换幕重置能量后可以再打一发大招', () => {
+    const engine = makeEngine([1, 1, 2, 3, 4, 5, 6, 7, 8], blastCfg);
+    engine.setAct(timedActAt(40));
+    expect(engine.energy).toBe(0);
+    expect(engine.act.index).toBe(2);
+    engine.energy = engine.cfg.energyMax;
+    engine.cooldownLeft = 0;
+    const result = engine.tap(0, 0)!;
+    expect(result.overdrive).toBe(true);
+    expect(engine.actOverdrives).toEqual([0, 1, 0]);
     expect(engine.energy).toBe(0);
   });
 

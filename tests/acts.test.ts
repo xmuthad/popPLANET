@@ -34,10 +34,25 @@ describe('timedActAt 三幕节奏', () => {
   it('第三幕得分能量双倍并刷新特殊泡泡', () => {
     const third = timedActAt(80);
     expect(third.index).toBe(3);
+    expect(third.overtime).toBe(false);
     expect(third.scoreFactor).toBe(2);
     expect(third.energyFactor).toBe(2);
     expect(third.spawnSpecial).toBe(true);
     expect(timedActAt(140).index).toBe(3);
+  });
+
+  it('超过基础时长进入补时：得分与能量不再双倍', () => {
+    const overtime = timedActAt(120);
+    expect(overtime.index).toBe(3);
+    expect(overtime.overtime).toBe(true);
+    expect(overtime.scoreFactor).toBe(1);
+    expect(overtime.energyFactor).toBe(1);
+    expect(overtime.short).toBe('加时赛');
+
+    const engine = new PopEngine(small, 1);
+    engine.setAct(timedActAt(120));
+    engine.load([3, 4, 5, 1, 2, 2, 6, 7, 8]);
+    expect(engine.tap(1, 1)!.score).toBe(20);
   });
 
   it('词条提高基础颜色数时也封顶 6 色', () => {
@@ -102,5 +117,38 @@ describe('引擎应用三幕效果', () => {
     expect(engine.specials().size).toBe(1);
     engine.restart(2);
     expect(engine.specials().size).toBe(0);
+  });
+
+  it('换幕会清空能量与冷却，让下一幕重新蓄能', () => {
+    const cfg: GameConfig = { ...small, energyMax: 100, energyPerBubble: 10 };
+    const engine = new PopEngine(cfg, 1);
+    engine.load([3, 4, 5, 1, 2, 2, 6, 7, 8]);
+    engine.tap(1, 1);
+    expect(engine.energy).toBeGreaterThan(0);
+    engine.setAct(timedActAt(40));
+    expect(engine.energy).toBe(0);
+    expect(engine.cooldownLeft).toBe(0);
+  });
+
+  it('forceOverdrive 每幕只能补发一次', () => {
+    const engine = new PopEngine(small, 1);
+    engine.load([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const first = engine.forceOverdrive()!;
+    expect(first.overdrive).toBe(true);
+    expect(first.blastScore).toBe(9 * small.scorePerBubble);
+    expect(engine.overdriveCount).toBe(1);
+    expect(engine.actOverdrives).toEqual([1, 0, 0]);
+    expect(engine.forceOverdrive()).toBeNull();
+  });
+
+  it('换幕后 forceOverdrive 重新可用', () => {
+    const engine = new PopEngine(small, 1);
+    engine.load([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    engine.forceOverdrive();
+    engine.setAct(timedActAt(40));
+    const second = engine.forceOverdrive();
+    expect(second).not.toBeNull();
+    expect(engine.actOverdrives).toEqual([1, 1, 0]);
+    expect(engine.overdriveCount).toBe(2);
   });
 });

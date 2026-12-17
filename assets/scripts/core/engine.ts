@@ -74,6 +74,8 @@ export class PopEngine {
   bestChain = 0;
   /** 当前幕的节奏参数，由渲染层或模拟脚本按进行时间推进 */
   act: ActEffects;
+  /** 每幕已经触发的大招次数；每幕最多一次 */
+  readonly actOverdrives: [number, number, number] = [0, 0, 0];
   private rng: Rng;
   /** 本局选中的词条；null 表示未选词条 */
   private readonly mod: Modifier | null;
@@ -96,8 +98,9 @@ export class PopEngine {
     }
   }
 
-  /** 切换当前幕：颜色数、得分/能量倍率与特殊泡泡随之改变 */
+  /** 切换当前幕：颜色数、得分/能量倍率与特殊泡泡随之改变；换幕时清空能量与大招次数限制 */
   setAct(act: TimedAct): void {
+    const changed = act.index !== this.act.index;
     this.act = {
       index: act.index,
       colors: act.colors,
@@ -105,6 +108,16 @@ export class PopEngine {
       energyFactor: act.energyFactor,
       spawnSpecial: act.spawnSpecial,
     };
+    if (changed) {
+      // 每一幕重新蓄能，保证每幕都能独立打出一发计划内大招
+      this.energy = 0;
+      this.cooldownLeft = 0;
+    }
+  }
+
+  /** 本幕大招是否已经用过 */
+  get actUltimateUsed(): boolean {
+    return this.actOverdrives[this.act.index - 1] > 0;
   }
 
   /** 供渲染层标记特殊泡泡 */
@@ -217,12 +230,15 @@ export class PopEngine {
     // 单回合能量获取上限随幕同步放大，避免第三幕双倍被旧上限吃掉
     const energyCap = Math.round(cfg.energyGainCap * Math.max(1, this.act.energyFactor));
     const gainedEnergy = Math.min(energyCap, Math.round(rawEnergy * energyMultiplier));
-    this.energy = Math.min(cfg.energyMax, this.energy + gainedEnergy);
+    // 本幕大招用掉后不再蓄能，能量条保持空，下一幕重新开始
+    this.energy = this.actUltimateUsed
+      ? 0
+      : Math.min(cfg.energyMax, this.energy + gainedEnergy);
 
     let blastScore = 0;
     let overdrive = false;
-    // 冷却期间即使能量已满也等到冷却结束再触发，保证两次暴走之间至少隔一段可操作时间
-    if (this.energy >= cfg.energyMax && this.cooldownLeft <= 0) {
+    // 每幕最多一次大招；能量满且本幕还没用过时触发
+    if (this.energy >= cfg.energyMax && this.cooldownLeft <= 0 && !this.actUltimateUsed) {
       overdrive = true;
       const cells: number[] = [];
       for (let i = 0; i < this.board.cells.length; i++) {
@@ -243,6 +259,7 @@ export class PopEngine {
 
       this.energy = 0;
       this.overdriveCount++;
+      this.actOverdrives[this.act.index - 1]++;
       this.cooldownLeft = cfg.overdriveCooldown;
       this.frenzyLeft = cfg.frenzyDuration;
     }
@@ -293,6 +310,62 @@ export class PopEngine {
       initialGroup: initialCount,
       chains: Math.max(0, chain - 1),
       scoreMultiplier,
+    };
+  }
+
+  /**
+   * 计划内大招：本幕结束时若能量还没满，强制清屏一次，保证每幕都有高潮。
+   * actIndex 默认当前幕；换幕瞬间要给上一幕补发时显式传入。
+   */
+  forceOverdrive(actIndex: 1 | 2 | 3 = this.act.index): TurnResult | null {
+    if (this.state !== 'playing') return null;
+    if (this.actOverdrives[actIndex - 1] > 0) return null;
+
+    const cfg = this.activeCfg();
+    const cells: number[] = [];
+    for (let i = 0; i < this.board.cells.length; i++) {
+      if (this.board.cells[i] !== 0) cells.push(i);
+    }
+    if (cells.length === 0) return null;
+
+    const events: TurnEvent[] = [];
+    const blastScore = cells.length * cfg.scorePerBubble;
+    this.totalPopped += cells.length;
+    removeCells(this.board, cells);
+    this.specialCells.clear();
+    events.push({ kind: 'overdrive', cells, score: blastScore });
+
+    const { moves } = applyGravity(this.board, cfg, this.rng, true);
+    if (moves.length > 0) events.push({ kind: 'fall', moves });
+
+    this.score += blastScore;
+    this.moves++;
+    this.overdriveCount++;
+    this.actOverdrives[actIndex - 1]++;
+    this.energy = 0;
+    this.cooldownLeft = cfg.overdriveCooldown;
+    this.frenzyLeft = cfg.frenzyDuration;
+
+    // 清屏补满后若仍无点可点，重排兜底
+    if (cfg.refill && ensurePlayable(this.board, cfg, this.rng)) {
+      const all: number[] = [];
+      for (let i = 0; i < this.board.cells.length; i++) {
+        if (this.board.cells[i] !== 0) all.push(i);
+      }
+      events.push({ kind: 'reshuffle', cells: all });
+    }
+
+    return {
+      events,
+      score: blastScore,
+      maxChain: 0,
+      popped: cells.length,
+      energy: this.energy,
+      overdrive: true,
+      blastScore,
+      initialGroup: 0,
+      chains: 0,
+      scoreMultiplier: 1,
     };
   }
 
@@ -359,6 +432,7 @@ export class PopEngine {
     this.totalPopped = 0;
     this.bestChain = 0;
     this.specialCells.clear();
+    this.actOverdrives.fill(0);
   }
 
   /** 直接载入一个局面（测试和调试用） */
@@ -375,6 +449,7 @@ export class PopEngine {
     this.totalPopped = 0;
     this.bestChain = 0;
     this.specialCells.clear();
+    this.actOverdrives.fill(0);
   }
 
   /** 每帧推进狂热倒计时与暴走冷却；只由渲染层在未暂停时调用 */

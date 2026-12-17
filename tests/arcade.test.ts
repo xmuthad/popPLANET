@@ -203,6 +203,39 @@ describe('ShooterMode 泡泡射击', () => {
     expect(mode.shots).toBe(1);
   });
 
+  it('瞄准落点与实际发射落点一致', () => {
+    const mode = new ShooterMode(cfg, 1);
+    mode.board.cells.fill(0);
+    mode.board.cells[0] = 1;
+    mode.board.cells[1] = 1;
+    const landing = mode.landingAt(2);
+    expect(landing).toBeGreaterThanOrEqual(0);
+    const turn = mode.tap(2)!;
+    expect(turn.shot!.to).toBe(landing);
+  });
+
+  it('落点必须从发射点看得到，不会吸到墙后', () => {
+    const mode = new ShooterMode(cfg, 1);
+    mode.board.cells.fill(0);
+    // 第三排封死，目标格在墙后时应该吸附到墙下方可见的空格
+    for (let c = 0; c < cfg.cols; c++) mode.board.cells[2 * cfg.cols + c] = 9;
+    const landing = mode.landingAt(2 * cfg.cols + 2);
+    expect(landing).toBeGreaterThanOrEqual(0);
+    expect(Math.floor(landing / cfg.cols)).toBeGreaterThan(2);
+  });
+
+  it('接下来三发颜色队列与实际发射顺序一致', () => {
+    const mode = new ShooterMode(cfg, 1);
+    mode.board.cells.fill(0);
+    const queue = mode.nextColors(3);
+    expect(queue).toHaveLength(3);
+    expect(queue[0]).toBe(mode.color);
+
+    const first = mode.tap(2)!;
+    expect(first.shot!.color).toBe(queue[0]);
+    expect(mode.nextColors(3).slice(0, 2)).toEqual(queue.slice(1, 3));
+  });
+
   it('三个同色连成一线后消除', () => {
     const mode = new ShooterMode(cfg, 1);
     mode.board.cells.fill(0);

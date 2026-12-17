@@ -396,6 +396,8 @@ export class ShooterMode implements ArcadeMode {
   /** 棋盘填满或无落点时提前结束 */
   private full = false;
   private rng: Rng;
+  /** 当前颜色之后的队列，菜单和 HUD 可以提前展示接下来几发 */
+  private upcoming: number[] = [];
   private readonly comboCounter = new ComboTracker(COMBO_WINDOW);
 
   constructor(private readonly cfg: GameConfig, seed: number) {
@@ -404,6 +406,19 @@ export class ShooterMode implements ArcadeMode {
     this.remaining = cfg.timeLimit || 90;
     this.fillTop();
     this.color = 1 + this.rng.int(SHOOTER_COLORS);
+    this.upcoming = Array.from({ length: 3 }, () => 1 + this.rng.int(SHOOTER_COLORS));
+  }
+
+  /** 接下来 count 发的颜色，第一个是当前这发 */
+  nextColors(count = 3): number[] {
+    return [this.color, ...this.upcoming].slice(0, Math.max(1, count));
+  }
+
+  /** 瞄准某个格子时实际会吸附到的落点；-1 表示没有可用落点 */
+  landingAt(index: number): number {
+    if (this.over) return -1;
+    const cols = this.cfg.cols;
+    return this.findLanding((index % cols) + 0.5, Math.floor(index / cols) + 0.5);
   }
 
   get resultTitle(): string {
@@ -430,10 +445,7 @@ export class ShooterMode implements ArcadeMode {
 
   tap(index: number): ArcadeTurn | null {
     if (this.over) return null;
-    const cols = this.cfg.cols;
-    const col = index % cols;
-    const row = Math.floor(index / cols);
-    const landing = this.findLanding(col + 0.5, row + 0.5);
+    const landing = this.landingAt(index);
     if (landing < 0) {
       this.full = true;
       this.over = true;
@@ -463,7 +475,8 @@ export class ShooterMode implements ArcadeMode {
     this.score += gained;
     this.cleared += cleared;
     this.shots++;
-    this.color = 1 + this.rng.int(SHOOTER_COLORS);
+    this.color = this.upcoming.shift() ?? 1 + this.rng.int(SHOOTER_COLORS);
+    this.upcoming.push(1 + this.rng.int(SHOOTER_COLORS));
 
     if (this.isFull()) {
       this.full = true;
@@ -484,6 +497,7 @@ export class ShooterMode implements ArcadeMode {
     this.board.cells.fill(0);
     this.fillTop();
     this.color = 1 + this.rng.int(SHOOTER_COLORS);
+    this.upcoming = Array.from({ length: 3 }, () => 1 + this.rng.int(SHOOTER_COLORS));
     this.score = 0;
     this.over = false;
     this.full = false;
@@ -538,13 +552,14 @@ export class ShooterMode implements ArcadeMode {
       if (r >= 0 && r < rows && cells[r * cols + c] !== 0) break;
     }
 
-    // 落点只能选有支撑的空格（顶排或与已有泡泡四邻接），避免泡泡悬空
+    // 落点只能选有支撑且从发射点看得到的空格，避免泡泡穿过已有泡泡悬空吸附
     let best = -1;
     let bestDistance = Infinity;
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         if (cells[r * cols + c] !== 0) continue;
         if (r !== 0 && !this.hasNeighbor(r, c)) continue;
+        if (!this.canSee(c + 0.5, r + 0.5)) continue;
         const distance = (c + 0.5 - px) ** 2 + (r + 0.5 - py) ** 2;
         if (distance < bestDistance) {
           bestDistance = distance;
@@ -553,6 +568,27 @@ export class ShooterMode implements ArcadeMode {
       }
     }
     return best;
+  }
+
+  /** 从发射点中心到目标中心做采样，确认中间没有已有泡泡挡住视线 */
+  private canSee(tx: number, ty: number): boolean {
+    const { rows, cols } = this.cfg;
+    const cells = this.board.cells;
+    const fromX = cols / 2;
+    const fromY = rows + 0.8;
+    const dx = tx - fromX;
+    const dy = ty - fromY;
+    const length = Math.hypot(dx, dy) || 1;
+    const steps = Math.max(1, Math.ceil(length / 0.08));
+    for (let i = 1; i < steps; i++) {
+      const px = fromX + (dx * i) / steps;
+      const py = fromY + (dy * i) / steps;
+      if (px < 0 || px >= cols || py < 0) break;
+      const r = Math.floor(py);
+      const c = Math.floor(px);
+      if (r >= 0 && r < rows && cells[r * cols + c] !== 0) return false;
+    }
+    return true;
   }
 
   private hasNeighbor(r: number, c: number): boolean {

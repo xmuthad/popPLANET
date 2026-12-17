@@ -24,12 +24,14 @@ import {
   DailyState,
   dailyChallenge,
   dailyStars,
+  nextDailyReward,
   parseDailyState,
   recordDailyResult,
   serializeDailyState,
   shiftDateKey,
   todayProgress,
 } from '../core/daily';
+import { masteryOf } from '../core/progress';
 import { ArtSet, loadArt } from './Art';
 import { BoardView } from './BoardView';
 import { FxLayer } from './FxLayer';
@@ -55,6 +57,7 @@ const KEY_HAPTIC = 'pop.haptic';
 const KEY_GUIDE_PREFIX = 'pop.guide.';
 const GUIDE_MODES: readonly GameMode[] = ['timed', 'wrap', 'merge', 'shooter'];
 const KEY_BEST_PREFIX = 'pop.best.';
+const KEY_PLAYS_PREFIX = 'pop.plays.';
 const KEY_DAILY = 'pop.daily.v1';
 const NO_SPECIALS: ReadonlyMap<number, WrapSpecial> = new Map();
 
@@ -100,6 +103,25 @@ function readBest(mode: GameMode): number {
     return Number.isFinite(value) && value > 0 ? value : 0;
   } catch {
     return 0;
+  }
+}
+
+/** 读取某个模式的累计游玩次数；用于菜单精通等级 */
+function readPlays(mode: GameMode): number {
+  try {
+    const raw = sys.localStorage.getItem(KEY_PLAYS_PREFIX + mode);
+    const value = raw === null ? 0 : Number.parseInt(raw, 10);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function savePlays(mode: GameMode, plays: number): void {
+  try {
+    sys.localStorage.setItem(KEY_PLAYS_PREFIX + mode, String(plays));
+  } catch {
+    // 存储失败只影响菜单统计，不阻断结算
   }
 }
 
@@ -263,6 +285,7 @@ export class GameApp extends Component {
     this.fx = new FxLayer(board.node, art);
     board.onCellTap = (index) => void this.handleTap(index);
     board.onCellDrag = (index) => void this.handleTap(index);
+    board.onCellAim = (index) => this.updateAim(index);
     hud.onRestart = () => {
       sfx.play('button', 0.6);
       this.haptics.vibrate('light');
@@ -279,9 +302,11 @@ export class GameApp extends Component {
       this.newGame('timed', true);
     };
     hud.dailySummary = () => this.dailySummary();
+    hud.modeSummary = (mode) => this.modeSummary(mode);
     hud.onMenuOpen = () => {
       // 菜单打开后不再回放入场/动画期间缓存的点击
       this.queuedTap = -1;
+      this.board?.clearAim();
       this.hud?.hideGuide();
     };
     this.newGame();
@@ -318,8 +343,10 @@ export class GameApp extends Component {
     const info = modeInfo(mode);
     this.hud.hideMenu();
     this.hud.hideGameOver();
+    this.hud.hideRestartConfirm();
     this.hud.hideCombo();
     this.hud.hideGuide();
+    this.board.clearAim();
 
     if (isPopMode(mode)) {
       this.arcade = null;
@@ -327,6 +354,7 @@ export class GameApp extends Component {
       this.hud.setEnergyVisible(true);
       this.hud.setEnergy(0, this.engine.cfg.energyMax);
       this.hud.showQuest(this.quests.current, 0);
+      this.hud.setShooterQueue([]);
     } else {
       this.engine = null;
       this.arcade = createArcadeMode(
@@ -338,6 +366,9 @@ export class GameApp extends Component {
       this.hud.setEnergy(0, 1);
       this.hud.hideQuest();
       this.hud.setFrenzy(0);
+      this.hud.setShooterQueue(
+        mode === 'shooter' ? (this.arcade as ShooterMode).nextColors(3) : [],
+      );
     }
 
     this.remaining = info.timeLimit;
@@ -388,6 +419,10 @@ export class GameApp extends Component {
     // 切到后台时完全不推进计时，回来后也不会被一帧的大 dt 吃掉时间
     if (this.hidden) return;
     if (hud.menuOpen) {
+      this.queuedTap = -1;
+      return;
+    }
+    if (hud.confirmOpen) {
       this.queuedTap = -1;
       return;
     }
@@ -447,20 +482,18 @@ export class GameApp extends Component {
   private async handleTap(index: number): Promise<void> {
     const { engine, arcade, board, hud, animator } = this;
     if (!board || !hud || !animator) return;
-    // 菜单打开时暂停玩法，任何点击都不进入游戏
-    if (hud.menuOpen) return;
-    // 消除模式动画期间缓存最后一次点击，播完立刻补上
+    // 菜单或重开确认框打开时暂停玩法，任何点击都不进入游戏
+    if (hud.menuOpen || hud.confirmOpen) return;
+    // 动画期间统一缓存最后一次点击，合成/射击与限时模式共用同一套补打逻辑
     if (this.busy) {
-      if (engine && !arcade && !this.introLocked) {
-        // 保留动画期间的最后一次点击；回合结束后由调用方立即补打
-        this.queuedTap = index;
-      }
+      if (!this.introLocked) this.queuedTap = index;
       return;
     }
     if (this.mode === 'timed' && this.remaining <= 0) return;
 
     if (arcade) {
       if (arcade.over) return;
+      this.board?.clearAim();
       const turn = arcade.tap(index);
       if (!turn) {
         // 泡泡纸拖过凹坑是正常情况，不发声也不震动
@@ -475,6 +508,9 @@ export class GameApp extends Component {
       }
       board.highlight([]);
       this.dismissGuide();
+      if (arcade.id === 'shooter') {
+        hud.setShooterQueue((arcade as ShooterMode).nextColors(3));
+      }
       const didPop = turn.popped.length > 0 || (turn.dropped?.length ?? 0) > 0;
       const combo = turn.combo ?? 1;
       if (didPop) {
@@ -556,11 +592,20 @@ export class GameApp extends Component {
 
     // 任务加时可能把已经到 0 的时间拉回来：本局继续，不弹结算
     // 演出期间如果打开了菜单，丢弃缓存点击，避免菜单背后继续操作
-    if (hud.menuOpen) {
+    if (hud.menuOpen || hud.confirmOpen) {
       this.queuedTap = -1;
       return;
     }
+    this.pumpQueuedTap();
+  }
 
+  /** 补打动画期间缓存的最后一次点击；限时、合成、射击共用 */
+  private pumpQueuedTap(): void {
+    const { hud } = this;
+    if (this.finished || this.busy || !hud || hud.menuOpen || hud.confirmOpen) {
+      this.queuedTap = -1;
+      return;
+    }
     const next = this.queuedTap;
     this.queuedTap = -1;
     if (next >= 0) void this.handleTap(next);
@@ -626,8 +671,12 @@ export class GameApp extends Component {
     board.sync(arcade.board, true);
     this.busy = false;
     hud.setScore(arcade.score);
+    if (arcade.id === 'shooter') {
+      hud.setShooterQueue((arcade as ShooterMode).nextColors(3));
+    }
     this.refreshStatus();
     if (arcade.over) this.finishArcade();
+    else this.pumpQueuedTap();
   }
 
   /** 无限泡泡纸：捏破留凹坑，下一帧由 sync 把回弹的新泡泡弹出来 */
@@ -749,6 +798,23 @@ export class GameApp extends Component {
     }
   }
 
+  /** 泡泡射击瞄准：把点击格换算成实际落点，驱动棋盘虚线与颜色预览 */
+  private updateAim(index: number): void {
+    const { arcade, board, hud } = this;
+    if (!arcade || arcade.id !== 'shooter' || !board) return;
+    if (index < 0 || this.busy || this.finished || hud?.menuOpen || hud?.confirmOpen) {
+      board.clearAim();
+      return;
+    }
+    const shooter = arcade as ShooterMode;
+    const landing = shooter.landingAt(index);
+    if (landing < 0) {
+      board.clearAim();
+      return;
+    }
+    board.showAim(landing, shooter.nextColors(1)[0]);
+  }
+
   /** 当前棋盘上最大的同色群，供 big 任务 HUD 显示 N/目标 */
   private maxGroupSize(): number {
     const engine = this.engine;
@@ -769,6 +835,8 @@ export class GameApp extends Component {
     const { arcade, hud } = this;
     // 动画播放中先不结算，等这一回合播完再弹
     if (!arcade || !hud || this.busy || this.finished) return;
+    this.queuedTap = -1;
+    this.board?.clearAim();
     this.showRunResult(arcade.score, arcade.resultHint(), arcade.resultTitle);
   }
 
@@ -776,6 +844,11 @@ export class GameApp extends Component {
   private showRunResult(score: number, hint: string, title: string): void {
     const { hud } = this;
     if (!hud || this.finished || this.pendingResult) return;
+
+    // 完成一局后累加该模式游玩次数，菜单的精通等级据此计算
+    savePlays(this.mode, readPlays(this.mode) + 1);
+    this.queuedTap = -1;
+    this.board?.clearAim();
 
     // 最高分在终局时立即落盘，避免玩家在菜单里直接切模式而丢记录
     let isNew = score > this.best;
@@ -888,19 +961,27 @@ export class GameApp extends Component {
     ];
   }
 
-  /** 菜单上的每日挑战摘要：日期、今日星级和连续参与天数 */
+  /** 菜单上的每日挑战摘要：今日星级、连续天数、明日奖励 */
   private dailySummary(): string {
     const today = dailyChallenge();
     const progress = todayProgress(this.dailyState, today.key);
-    const stars = '★'.repeat(progress.stars) + '☆'.repeat(3 - progress.stars);
     const playedToday = this.dailyState.lastDate === today.key;
     const playedYesterday = this.dailyState.lastDate === shiftDateKey(today.key, -1);
-    const streak = playedToday
-      ? `连续 ${this.dailyState.streak} 天`
+    const streak = playedToday || playedYesterday ? this.dailyState.streak : 0;
+    const streakText = playedToday
+      ? `连续 ${streak} 天`
       : playedYesterday
-        ? `昨日已连 ${this.dailyState.streak} 天`
+        ? `连续 ${streak} 天（今天待续）`
         : '今天还没玩';
-    return `${today.label}  ${stars}  ·  ${streak}`;
+    return `今日 ${progress.stars}/3 星 · ${streakText} · 明日奖励：${nextDailyReward(streak)}`;
+  }
+
+  /** 菜单模式按钮第二行：最佳成绩、游玩次数和精通等级 */
+  private modeSummary(mode: GameMode): string {
+    const best = readBest(mode);
+    const plays = readPlays(mode);
+    const bestText = best > 0 ? best.toLocaleString() : '—';
+    return `最佳 ${bestText} · ${plays} 局 · ${masteryOf(plays)}`;
   }
 
   private flushPendingResult(): void {

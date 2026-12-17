@@ -8,14 +8,14 @@ import {
   dailySeed,
   dailyStars,
   dateKey,
+  nextDailyReward,
   parseDailyState,
   recordDailyResult,
   shiftDateKey,
   todayProgress,
 } from '../assets/scripts/core/daily';
 
-describe('每日挑战日期与种子', () => {
-  it('本地日期 key 格式正确，跨天偏移可用', () => {
+describe('每日挑战日期与种子', () => {  it('本地日期 key 格式正确，跨天偏移可用', () => {
     const date = new Date(2026, 11, 6, 23, 50);
     const key = dateKey(date);
     expect(key).toBe('2026-12-06');
@@ -100,5 +100,12 @@ describe('每日存档与连续天数', () => {
     expect(parsed.streak).toBe(4);
     expect(parsed.todayStars).toBe(3);
     expect(parsed.todayBest).toBe(0);
+  });
+
+  it('明日奖励按连续天数三天一轮', () => {
+    expect(nextDailyReward(0)).toBe('徽章');
+    expect(nextDailyReward(1)).toBe('贴纸');
+    expect(nextDailyReward(3)).toBe('徽章');
+    expect(nextDailyReward(4)).toBe('贴纸');
   });
 });

@@ -1,10 +1,10 @@
-import { EventMouse, EventTouch, Node, UITransform, Vec3 } from 'cc';
+import { Color, EventMouse, EventTouch, Graphics, Node, Sprite, UITransform, UIOpacity, Vec3 } from 'cc';
 import type { WrapSpecial } from '../core/arcade';
 import { Board } from '../core/board';
 import { FallMove } from '../core/rules';
 import { ArtSet } from './Art';
 import { BubbleView } from './BubbleView';
-import { createNode } from './ui';
+import { ACCENT, createNode, createSprite } from './ui';
 
 /** 开局入场时每个泡泡的错峰延迟 */
 const INTRO_STAGGER = 0.012;
@@ -23,6 +23,8 @@ export class BoardView {
   onCellTap: (index: number) => void = () => {};
   /** 按住拖动时经过新格子触发；只在 dragMode 下启用 */
   onCellDrag: (index: number) => void = () => {};
+  /** 瞄准时经过的格子，供泡泡射击绘制虚线和落点预览 */
+  onCellAim: (index: number) => void = () => {};
 
   private bubbles: (BubbleView | null)[] = [];
   private art: ArtSet;
@@ -31,6 +33,9 @@ export class BoardView {
   private dragMode = false;
   private lastDrag = -1;
   private highlighted: number[] = [];
+  private aimGraphics!: Graphics;
+  private aimPreview!: Sprite;
+  private aimOpacity!: UIOpacity;
 
   constructor(parent: Node, side: number, rows: number, cols: number, art: ArtSet) {
     this.rows = rows;
@@ -40,6 +45,16 @@ export class BoardView {
     this.art = art;
     this.node = createNode('board', parent, side, side);
     this.bubbles = new Array(rows * cols).fill(null);
+
+    // 瞄准层放在棋盘节点里，每次显示时提升到最上层
+    const aim = createNode('aim', this.node, side, side);
+    this.aimGraphics = aim.addComponent(Graphics);
+    const preview = createSprite('aim-preview', this.node, null, this.bubbleSize(), this.bubbleSize());
+    this.aimPreview = preview;
+    this.aimOpacity = preview.node.addComponent(UIOpacity);
+    this.aimOpacity.opacity = 160;
+    preview.node.active = false;
+
     this.node.on(Node.EventType.TOUCH_START, this.handleTouchStart, this);
     this.node.on(Node.EventType.TOUCH_MOVE, this.handleTouchMove, this);
     this.node.on(Node.EventType.TOUCH_END, this.handleTouchEnd, this);
@@ -75,6 +90,7 @@ export class BoardView {
     this.lastDrag = -1;
     this.touchStart = -1;
     this.setPressed(-1);
+    this.clearAim();
   }
 
   /** 同步特殊泡泡标记；不在 map 里的格子会清掉标记 */
@@ -82,6 +98,37 @@ export class BoardView {
     for (let i = 0; i < this.bubbles.length; i++) {
       this.bubbles[i]?.setSpecial(specials.get(i) ?? null);
     }
+  }
+
+  /** 泡泡射击瞄准：从底部中央画虚线到实际落点，并用半透明泡泡预览颜色 */
+  showAim(landing: number, color: number): void {
+    if (landing < 0) {
+      this.clearAim();
+      return;
+    }
+    const target = this.positionOf(landing);
+    const fromX = 0;
+    const fromY = -this.side / 2 - this.cellSize * 0.8;
+    const graphics = this.aimGraphics;
+    graphics.clear();
+    graphics.lineWidth = 5;
+    graphics.strokeColor = new Color(ACCENT.r, ACCENT.g, ACCENT.b, 190);
+    this.drawDashedLine(fromX, fromY, target.x, target.y);
+    graphics.lineWidth = 4;
+    graphics.circle(target.x, target.y, this.cellSize * 0.42);
+    graphics.stroke();
+
+    this.aimPreview.spriteFrame = this.art.bubbles[color] ?? null;
+    this.aimPreview.node.setPosition(target.x, target.y, 0);
+    this.aimPreview.node.active = true;
+    // 新出现的泡泡会追加到节点末尾，瞄准层每次显示时重新置顶
+    this.aimGraphics.node.setSiblingIndex(this.node.children.length - 1);
+    this.aimPreview.node.setSiblingIndex(this.node.children.length - 1);
+  }
+
+  clearAim(): void {
+    this.aimGraphics.clear();
+    this.aimPreview.node.active = false;
   }
 
   /** 开局入场动画全部结束所需的时间，供入口锁定输入 */
@@ -93,6 +140,7 @@ export class BoardView {
   /** 清空棋盘上所有泡泡的显示 */
   clear(): void {
     this.setPressed(-1);
+    this.clearAim();
     for (let i = 0; i < this.bubbles.length; i++) this.remove(i);
   }
 
@@ -132,7 +180,7 @@ export class BoardView {
     view.setColor(color);
     const half = this.side / 2;
     const startX = 0;
-    const startY = -half - this.cellSize * 1.2;
+    const startY = -half - this.cellSize * 0.8;
     view.setPosition(startX, startY);
     this.bubbles[to] = view;
     const { x, y } = this.positionOf(to);
@@ -173,6 +221,7 @@ export class BoardView {
     this.touchStart = index;
     this.setPressed(index);
     if (this.dragMode) this.emitDrag(index);
+    else this.onCellAim(index);
   }
 
   private handleTouchMove(event: EventTouch): void {
@@ -180,11 +229,13 @@ export class BoardView {
     const index = this.indexAt(event);
     this.setPressed(index);
     if (this.dragMode) this.emitDrag(index);
+    else this.onCellAim(index);
   }
 
   private handleTouchEnd(): void {
     this.setPressed(-1);
     this.lastDrag = -1;
+    this.clearAim();
     if (this.touchStart < 0) return;
     const start = this.touchStart;
     this.touchStart = -1;
@@ -196,6 +247,7 @@ export class BoardView {
     this.setPressed(-1);
     this.touchStart = -1;
     this.lastDrag = -1;
+    this.clearAim();
   }
 
   private handleMouseDown(event: EventMouse): void {
@@ -205,6 +257,7 @@ export class BoardView {
     this.touchStart = index;
     this.setPressed(index);
     if (this.dragMode) this.emitDrag(index);
+    else this.onCellAim(index);
   }
 
   private handleMouseMove(event: EventMouse): void {
@@ -212,11 +265,13 @@ export class BoardView {
     const index = this.indexAt(event);
     this.setPressed(index);
     if (this.dragMode) this.emitDrag(index);
+    else this.onCellAim(index);
   }
 
   private handleMouseUp(): void {
     this.setPressed(-1);
     this.lastDrag = -1;
+    this.clearAim();
     if (this.touchStart < 0) return;
     const start = this.touchStart;
     this.touchStart = -1;
@@ -256,6 +311,21 @@ export class BoardView {
       x: -half + (col + 0.5) * this.cellSize,
       y: half - (row + 0.5) * this.cellSize,
     };
+  }
+
+  private drawDashedLine(fromX: number, fromY: number, toX: number, toY: number): void {
+    const dx = toX - fromX;
+    const dy = toY - fromY;
+    const length = Math.hypot(dx, dy) || 1;
+    const dash = this.cellSize * 0.24;
+    const gap = this.cellSize * 0.15;
+    for (let distance = 0; distance < length; distance += dash + gap) {
+      const start = distance / length;
+      const end = Math.min(1, (distance + dash) / length);
+      this.aimGraphics.moveTo(fromX + dx * start, fromY + dy * start);
+      this.aimGraphics.lineTo(fromX + dx * end, fromY + dy * end);
+    }
+    this.aimGraphics.stroke();
   }
 
   private bubbleSize(): number {

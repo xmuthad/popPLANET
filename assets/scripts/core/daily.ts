@@ -10,6 +10,14 @@ export const DAILY_GOALS: readonly DailyGoal[] = [
   { score: 45000, label: '本局达到 45,000 分' },
 ];
 
+/** 连续挑战的明日奖励按三天一轮展示，给菜单一个轻量的长期目标 */
+export const DAILY_REWARDS = ['徽章', '贴纸', '气泡框'] as const;
+
+export function nextDailyReward(streak: number): string {
+  const index = Math.max(0, Math.floor(streak)) % DAILY_REWARDS.length;
+  return DAILY_REWARDS[index];
+}
+
 /** 每日挑战存档：只保留今天的最佳成绩和连续参与信息 */
 export interface DailyState {
   /** 最近一次完成挑战的日期，YYYY-MM-DD */

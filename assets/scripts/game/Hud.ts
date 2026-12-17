@@ -46,6 +46,8 @@ export class Hud {
   onDaily: () => void = () => {};
   /** 菜单需要最新每日进度时回调，返回一行摘要 */
   dailySummary: () => string = () => '';
+  /** 菜单需要某个模式的最佳成绩、游玩次数和精通等级 */
+  modeSummary: (mode: GameMode) => string = () => '';
   onModeChange: (mode: GameMode) => void = () => {};
   onMenuOpen: () => void = () => {};
   onToggleSound: (on: boolean) => void = () => {};
@@ -59,6 +61,9 @@ export class Hud {
   private modeLabel: Label;
   private menu: Node | null = null;
   private help: Node | null = null;
+  private restartConfirm: Node | null = null;
+  private shooterQueue: Node | null = null;
+  private shooterQueueSprites: Sprite[] = [];
   private currentMode: GameMode = 'timed';
   private soundOn = true;
   private hapticOn = true;
@@ -165,7 +170,7 @@ export class Hud {
 
     const restart = createButton('restart', this.node, 220, 80, '重新开始', 28, CARD, INK, this.art.panel);
     placeBottom(restart, 120);
-    restart.on(Button.EventType.CLICK, () => this.onRestart(), this);
+    restart.on(Button.EventType.CLICK, () => this.requestRestart(), this);
     this.restartButton = restart;
   }
 
@@ -378,6 +383,112 @@ export class Hud {
     this.energyBar.active = visible;
   }
 
+  /** 泡泡射击接下来三发的颜色队列；传空数组隐藏 */
+  setShooterQueue(colors: number[]): void {
+    if (colors.length === 0) {
+      if (this.shooterQueue) this.shooterQueue.active = false;
+      return;
+    }
+    if (!this.shooterQueue) {
+      const node = createNode('shooter-queue', this.node, 220, 40);
+      node.setPosition(0, 378);
+      const caption = createLabel('caption', node, '接下来', 18, INK_SOFT);
+      caption.node.setPosition(-72, 0);
+      for (let i = 0; i < 3; i++) {
+        const sprite = createSprite(`queue-${i}`, node, null, 30, 30);
+        sprite.node.setPosition(-18 + i * 40, 0);
+        this.shooterQueueSprites.push(sprite);
+      }
+      this.shooterQueue = node;
+    }
+    this.shooterQueue.active = true;
+    for (let i = 0; i < this.shooterQueueSprites.length; i++) {
+      const color = colors[i];
+      const sprite = this.shooterQueueSprites[i];
+      if (color === undefined) {
+        sprite.node.active = false;
+        continue;
+      }
+      sprite.node.active = true;
+      sprite.spriteFrame = this.art.bubbles[color] ?? null;
+    }
+  }
+
+  /** 重新开始确认框是否打开；打开时游戏计时与输入都需要暂停 */
+  get confirmOpen(): boolean {
+    return this.restartConfirm !== null;
+  }
+
+  /** 分数大于 0 时先确认，避免误触清掉本局成绩 */
+  private requestRestart(): void {
+    if (this.scoreTarget <= 0) {
+      this.onRestart();
+      return;
+    }
+    this.showRestartConfirm();
+  }
+
+  private showRestartConfirm(): void {
+    if (this.restartConfirm || this.overlay || this.menu) return;
+    const overlay = createStretched('restart-confirm', this.node);
+    overlay.on(Node.EventType.TOUCH_END, () => {}, this);
+    this.addDim(overlay);
+
+    const card = this.panel('confirm-card', overlay, 540, 320, false);
+    align(card, { center: true });
+    card.setScale(0.9, 0.9, 1);
+    const cardOpacity = card.addComponent(UIOpacity);
+    cardOpacity.opacity = 0;
+    tween(cardOpacity).to(0.16, { opacity: 255 }).start();
+    tween(card).to(0.22, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+
+    const title = createLabel('confirm-title', card, '重新开始？', 34, INK);
+    title.node.setPosition(0, 68);
+    addTextShadow(title, new Color(255, 255, 255, 170), new Vec2(0, -3), 0);
+
+    const detail = createLabel(
+      'confirm-detail',
+      card,
+      `当前得分 ${this.scoreTarget.toLocaleString()} 会丢失`,
+      21,
+      INK_SOFT,
+    );
+    detail.node.setPosition(0, 16);
+
+    const keep = createButton('confirm-keep', card, 220, 70, '继续本局', 24, CARD, INK, this.art.panel);
+    keep.setPosition(-120, -80);
+    keep.on(Button.EventType.CLICK, () => this.hideRestartConfirm(), this);
+
+    const again = createButton(
+      'confirm-again',
+      card,
+      220,
+      70,
+      '重新开始',
+      24,
+      ACCENT,
+      CARD,
+      this.art.panelAccent,
+    );
+    again.setPosition(120, -80);
+    again.on(
+      Button.EventType.CLICK,
+      () => {
+        this.hideRestartConfirm();
+        this.onRestart();
+      },
+      this,
+    );
+
+    this.restartConfirm = overlay;
+  }
+
+  hideRestartConfirm(): void {
+    if (!this.restartConfirm) return;
+    this.restartConfirm.destroy();
+    this.restartConfirm = null;
+  }
+
   /** 同步音效/震动开关的显示状态 */
   setAudioSettings(sound: boolean, haptic: boolean): void {
     this.soundOn = sound;
@@ -421,6 +532,7 @@ export class Hud {
     if (this.overlay) return;
     this.hideCombo();
     this.hideGuide();
+    this.hideRestartConfirm();
     // 结算不应和玩法菜单叠在一起
     this.hideMenu();
     const overlay = createStretched('overlay', this.node);
@@ -537,6 +649,7 @@ export class Hud {
     if (this.menu || this.overlay) return;
     this.hideCombo();
     this.hideGuide();
+    this.hideRestartConfirm();
     this.onMenuOpen();
     const overlay = createStretched('menu-overlay', this.node);
     overlay.on(Node.EventType.TOUCH_END, () => {}, this);
@@ -598,7 +711,7 @@ export class Hud {
     daily.setPosition(0, 200);
     const dailyTitle = createLabel('daily-title', daily, '每日挑战 · 固定棋盘', 28, CARD);
     dailyTitle.node.setPosition(0, 16);
-    const dailyDetail = createLabel('daily-detail', daily, this.dailySummary(), 20, CARD);
+    const dailyDetail = createLabel('daily-detail', daily, this.dailySummary(), 19, CARD);
     dailyDetail.node.setPosition(0, -20);
     daily.getChildByName('label')!.active = false;
     daily.on(
@@ -626,6 +739,15 @@ export class Hud {
         current ? this.art.panelAccent : this.art.panel,
       );
       button.setPosition(col === 0 ? -165 : 165, 72 - row * 160);
+      // 按钮内追加该模式的最佳成绩、游玩次数与精通等级
+      const summary = createLabel(
+        `menu-${mode.id}-summary`,
+        button,
+        this.modeSummary(mode.id),
+        17,
+        current ? CARD : INK_SOFT,
+      );
+      summary.node.setPosition(0, -52);
       button.on(
         Button.EventType.CLICK,
         () => {

@@ -1,0 +1,574 @@
+import { Board, findGroup, findGroups, generateBoard } from './board';
+import { ComboTracker } from './combo';
+import { GameConfig, GameMode } from './config';
+import { FallMove, applyGravity, removeCells } from './rules';
+import { Rng } from './rng';
+
+/** 无限泡泡纸的特殊泡泡：星星爆 3×3、大泡爆十字、彩虹消同色 */
+export type WrapSpecial = 'star' | 'big' | 'rainbow';
+
+/** 一次捏破在一张纸上的结算信息 */
+export interface WrapTurnInfo {
+  combo: number;
+  special?: WrapSpecial;
+  sheetCleared: boolean;
+  sheetProgress: number;
+  sheetTotal: number;
+}
+
+/** 一次操作产生的视觉与得分结果，由渲染层统一播放 */
+export interface ArcadeTurn {
+  popped: number[];
+  fall: FallMove[];
+  gained: number;
+  /** 悬挂掉落（泡泡射击） */
+  dropped?: number[];
+  /** 发射的泡泡与落点（泡泡射击） */
+  shot?: { to: number; color: number };
+  /** 无限泡泡纸：连击、特殊泡泡和整张进度 */
+  wrap?: WrapTurnInfo;
+}
+
+export interface ArcadeStatus {
+  text: string;
+  danger: boolean;
+}
+
+/** 泡泡纸一次捏破后，凹坑回弹补新泡泡的延迟（秒） */
+export const WRAP_REFILL_DELAY = 0.35;
+
+/** 特殊泡泡的额外得分 */
+const SPECIAL_BONUS: Record<WrapSpecial, number> = {
+  star: 30,
+  big: 20,
+  rainbow: 80,
+};
+
+/** 五种解压玩法共用的模式接口 */
+export interface ArcadeMode {
+  readonly id: GameMode;
+  readonly board: Board;
+  /** 点击即反馈，不等待消除动画（泡泡纸、手速类玩法） */
+  readonly instant?: boolean;
+  score: number;
+  over: boolean;
+  readonly resultTitle: string;
+  /** 结算面板里的本局摘要 */
+  resultHint(): string;
+  status(): ArcadeStatus;
+  update(dt: number): void;
+  tap(index: number): ArcadeTurn | null;
+  /** 需要描边高亮的格子（合成选中） */
+  selection?(): number[];
+  /** 泡泡纸当前场上的特殊泡泡 */
+  specials?(): ReadonlyMap<number, WrapSpecial>;
+  restart(seed?: number): void;
+}
+
+export const COLOR_NAMES = ['', '红', '黄', '绿', '蓝', '紫'];
+
+function blankBoard(cfg: GameConfig): Board {
+  const board = generateBoard(cfg.rows, cfg.cols, cfg.colors, cfg.minTap, new Rng(1));
+  board.cells.fill(0);
+  return board;
+}
+
+function refill(board: Board, cfg: GameConfig, rng: Rng, colors = cfg.colors): FallMove[] {
+  return applyGravity(board, { ...cfg, colors }, rng, true).moves;
+}
+
+function neighbor(a: number, b: number, cols: number): boolean {
+  const ar = Math.floor(a / cols);
+  const ac = a % cols;
+  const br = Math.floor(b / cols);
+  const bc = b % cols;
+  return Math.abs(ar - br) + Math.abs(ac - bc) === 1;
+}
+
+/** 无限泡泡纸：按住拖动连续捏，捏破先留凹坑再回弹；捏满一张完成本局 */
+export class WrapMode implements ArcadeMode {
+  readonly id: GameMode = 'wrap';
+  readonly instant = true;
+  readonly board: Board;
+  readonly sheetTotal: number;
+  score = 0;
+  over = false;
+  count = 0;
+  elapsed = 0;
+  combo = 0;
+  bestCombo = 0;
+  sheetProgress = 0;
+  private rng: Rng;
+  private readonly comboCounter = new ComboTracker();
+  /** 正在回弹的凹坑：索引 → 剩余秒数 */
+  private readonly pending = new Map<number, number>();
+  /** 场上的特殊泡泡 */
+  private readonly specialMap = new Map<number, WrapSpecial>();
+
+  constructor(private readonly cfg: GameConfig, seed: number) {
+    this.rng = new Rng(seed);
+    this.board = generateBoard(cfg.rows, cfg.cols, cfg.colors, cfg.minTap, this.rng);
+    this.sheetTotal = cfg.rows * cfg.cols;
+  }
+
+  get resultTitle(): string {
+    return '本张完成';
+  }
+
+  resultHint(): string {
+    return `本张用时 ${this.elapsed.toFixed(1)} 秒 · 最高连击 ${this.bestCombo}`;
+  }
+
+  status(): ArcadeStatus {
+    return {
+      text: `本张 ${this.sheetProgress}/${this.sheetTotal} · 已捏 ${this.count} 个`,
+      danger: false,
+    };
+  }
+
+  update(dt: number): void {
+    if (this.over) return;
+    this.elapsed += dt;
+    if (this.pending.size === 0) return;
+    // 不用 [...this.pending]：Cocos 的 ES5 构建会把它编译成 [].concat(map)，
+    // 得到的是 Map 本身而不是 [索引, 剩余时间] 条目。
+    const entries: [number, number][] = [];
+    this.pending.forEach((remaining, index) => entries.push([index, remaining]));
+    for (const [index, remaining] of entries) {
+      const next = remaining - dt;
+      if (next > 0) {
+        this.pending.set(index, next);
+        continue;
+      }
+      this.pending.delete(index);
+      this.board.cells[index] = 1 + this.rng.int(this.cfg.colors);
+      // 回弹时小概率变成特殊泡泡，让连续拖动有惊喜
+      if (this.rng.int(100) < 7) this.specialMap.set(index, this.randomSpecial());
+    }
+  }
+
+  tap(index: number): ArcadeTurn | null {
+    if (this.over || this.board.cells[index] === 0 || this.pending.has(index)) return null;
+    const special = this.specialMap.get(index);
+    const area = this.areaFor(index, special);
+    const popped = area.filter((i) => this.board.cells[i] !== 0 && !this.pending.has(i));
+    if (popped.length === 0) return null;
+
+    const combo = this.comboCounter.hit(this.elapsed);
+    this.combo = combo;
+    this.bestCombo = Math.max(this.bestCombo, combo);
+
+    for (const at of popped) {
+      this.board.cells[at] = 0;
+      this.pending.set(at, WRAP_REFILL_DELAY);
+      this.specialMap.delete(at);
+      this.count++;
+    }
+    this.sheetProgress = Math.min(this.sheetTotal, this.sheetProgress + popped.length);
+    const gained = popped.length * this.cfg.scorePerBubble + (special ? SPECIAL_BONUS[special] : 0);
+    this.score += gained;
+    const sheetCleared = this.sheetProgress >= this.sheetTotal;
+    if (sheetCleared) this.over = true;
+
+    return {
+      popped,
+      fall: [],
+      gained,
+      wrap: { combo, special, sheetCleared, sheetProgress: this.sheetProgress, sheetTotal: this.sheetTotal },
+    };
+  }
+
+  specials(): ReadonlyMap<number, WrapSpecial> {
+    return this.specialMap;
+  }
+
+  /** 测试和调试用：直接给某个格子放特殊泡泡 */
+  setSpecial(index: number, special: WrapSpecial): void {
+    if (this.board.cells[index] !== 0) this.specialMap.set(index, special);
+  }
+
+  restart(seed: number = Date.now() >>> 0): void {
+    this.rng = new Rng(seed);
+    this.board.cells.set(generateBoard(this.cfg.rows, this.cfg.cols, this.cfg.colors, this.cfg.minTap, this.rng).cells);
+    this.score = 0;
+    this.count = 0;
+    this.elapsed = 0;
+    this.combo = 0;
+    this.bestCombo = 0;
+    this.sheetProgress = 0;
+    this.over = false;
+    this.pending.clear();
+    this.specialMap.clear();
+    this.comboCounter.reset();
+  }
+
+  /** 特殊泡泡影响范围；普通泡泡只影响自己 */
+  private areaFor(index: number, special?: WrapSpecial): number[] {
+    const { rows, cols } = this.cfg;
+    const row = Math.floor(index / cols);
+    const col = index % cols;
+    if (special === 'star') {
+      const cells: number[] = [];
+      for (let r = Math.max(0, row - 1); r <= Math.min(rows - 1, row + 1); r++) {
+        for (let c = Math.max(0, col - 1); c <= Math.min(cols - 1, col + 1); c++) {
+          cells.push(r * cols + c);
+        }
+      }
+      return cells;
+    }
+    if (special === 'big') {
+      const cells = [index];
+      if (row > 0) cells.push(index - cols);
+      if (row < rows - 1) cells.push(index + cols);
+      if (col > 0) cells.push(index - 1);
+      if (col < cols - 1) cells.push(index + 1);
+      return cells;
+    }
+    if (special === 'rainbow') {
+      const color = this.board.cells[index];
+      const cells: number[] = [];
+      for (let i = 0; i < this.board.cells.length; i++) {
+        if (this.board.cells[i] === color) cells.push(i);
+      }
+      return cells;
+    }
+    return [index];
+  }
+
+  private randomSpecial(): WrapSpecial {
+    const kinds: WrapSpecial[] = ['star', 'big', 'rainbow'];
+    return kinds[this.rng.int(kinds.length)];
+  }
+}
+
+const MAX_LEVEL = 5;
+
+/** 合成升级：两个相邻同级泡泡合成更高一级，满级爆炸 */
+export class MergeMode implements ArcadeMode {
+  readonly id: GameMode = 'merge';
+  readonly board: Board;
+  score = 0;
+  over = false;
+  merges = 0;
+  remaining: number;
+  private selectedIndex: number | null = null;
+  private rng: Rng;
+
+  constructor(private readonly cfg: GameConfig, seed: number) {
+    this.rng = new Rng(seed);
+    this.board = generateBoard(cfg.rows, cfg.cols, cfg.colors, cfg.minTap, this.rng);
+    for (let i = 0; i < this.board.cells.length; i++) {
+      this.board.cells[i] = 1 + this.rng.int(3);
+    }
+    this.remaining = cfg.timeLimit || 90;
+  }
+
+  get resultTitle(): string {
+    return '时间到';
+  }
+
+  resultHint(): string {
+    return `本局合成 ${this.merges} 次`;
+  }
+
+  status(): ArcadeStatus {
+    return {
+      text: `${Math.max(0, Math.ceil(this.remaining))}s · 已合成 ${this.merges} 次`,
+      danger: this.remaining <= 10,
+    };
+  }
+
+  update(dt: number): void {
+    if (this.over) return;
+    this.remaining -= dt;
+    if (this.remaining <= 0) this.over = true;
+  }
+
+  tap(index: number): ArcadeTurn | null {
+    if (this.over || this.board.cells[index] === 0) return null;
+    if (this.selectedIndex === null) {
+      this.selectedIndex = index;
+      return null;
+    }
+    if (this.selectedIndex === index) {
+      this.selectedIndex = null;
+      return null;
+    }
+    const from = this.selectedIndex;
+    const to = index;
+    const level = this.board.cells[from];
+    const canMerge =
+      level === this.board.cells[to] &&
+      level < MAX_LEVEL &&
+      neighbor(from, to, this.cfg.cols);
+    if (!canMerge) {
+      this.selectedIndex = index;
+      return null;
+    }
+
+    this.selectedIndex = null;
+    this.board.cells[from] = 0;
+    const next = level + 1;
+    this.board.cells[to] = next;
+    const popped = new Set<number>([from]);
+    let gained = next * 20;
+
+    // 合到满级：以目标格为中心炸掉 3×3
+    if (next >= MAX_LEVEL) {
+      const row = Math.floor(to / this.cfg.cols);
+      const col = to % this.cfg.cols;
+      for (let r = Math.max(0, row - 1); r <= Math.min(this.cfg.rows - 1, row + 1); r++) {
+        for (let c = Math.max(0, col - 1); c <= Math.min(this.cfg.cols - 1, col + 1); c++) {
+          const at = r * this.cfg.cols + c;
+          if (this.board.cells[at] !== 0) {
+            popped.add(at);
+            gained += this.cfg.scorePerBubble;
+          }
+        }
+      }
+    }
+    // Array.from 避免 ES5 构建把 Set 展开成 [].concat(set)
+    const poppedCells = Array.from(popped);
+    for (const at of poppedCells) this.board.cells[at] = 0;
+
+    const fall = refill(this.board, this.cfg, this.rng, 3);
+    this.score += gained;
+    this.merges++;
+    return { popped: poppedCells, fall, gained };
+  }
+
+  selection(): number[] {
+    return this.selectedIndex === null ? [] : [this.selectedIndex];
+  }
+
+  restart(seed: number = Date.now() >>> 0): void {
+    this.rng = new Rng(seed);
+    const fresh = generateBoard(this.cfg.rows, this.cfg.cols, this.cfg.colors, this.cfg.minTap, this.rng);
+    for (let i = 0; i < fresh.cells.length; i++) fresh.cells[i] = 1 + this.rng.int(3);
+    this.board.cells.set(fresh.cells);
+    this.selectedIndex = null;
+    this.score = 0;
+    this.merges = 0;
+    this.remaining = this.cfg.timeLimit || 90;
+    this.over = false;
+  }
+}
+
+/** 泡泡射击固定使用的颜色数：颜色太多会让开局几乎凑不出三消 */
+const SHOOTER_COLORS = 4;
+
+/** 泡泡射击：向目标点发射，碰撞吸附，三消后悬挂泡泡掉落 */
+export class ShooterMode implements ArcadeMode {
+  readonly id: GameMode = 'shooter';
+  readonly board: Board;
+  score = 0;
+  over = false;
+  remaining: number;
+  color: number;
+  shots = 0;
+  cleared = 0;
+  /** 棋盘填满或无落点时提前结束 */
+  private full = false;
+  private rng: Rng;
+
+  constructor(private readonly cfg: GameConfig, seed: number) {
+    this.rng = new Rng(seed);
+    this.board = blankBoard(cfg);
+    this.remaining = cfg.timeLimit || 90;
+    this.fillTop();
+    this.color = 1 + this.rng.int(SHOOTER_COLORS);
+  }
+
+  get resultTitle(): string {
+    return this.full ? '棋盘满了' : '时间到';
+  }
+
+  resultHint(): string {
+    return `发射 ${this.shots} 次 · 消除 ${this.cleared} 个`;
+  }
+
+  status(): ArcadeStatus {
+    return {
+      text: `${Math.max(0, Math.ceil(this.remaining))}s · 下一发 ${COLOR_NAMES[this.color] ?? ''}`,
+      danger: this.remaining <= 10,
+    };
+  }
+
+  update(dt: number): void {
+    if (this.over) return;
+    this.remaining -= dt;
+    if (this.remaining <= 0) this.over = true;
+  }
+
+  tap(index: number): ArcadeTurn | null {
+    if (this.over) return null;
+    const cols = this.cfg.cols;
+    const col = index % cols;
+    const row = Math.floor(index / cols);
+    const landing = this.findLanding(col + 0.5, row + 0.5);
+    if (landing < 0) {
+      this.full = true;
+      this.over = true;
+      return null;
+    }
+
+    const color = this.color;
+    this.board.cells[landing] = color;
+    const matched = findGroups(this.board)
+      .filter((group) => group.length >= 3)
+      .flat();
+    if (matched.length > 0) removeCells(this.board, matched);
+    const dropped = this.hanging();
+    for (const at of dropped) this.board.cells[at] = 0;
+
+    const gained = (matched.length + dropped.length) * this.cfg.scorePerBubble;
+    this.score += gained;
+    this.cleared += matched.length + dropped.length;
+    this.shots++;
+    this.color = 1 + this.rng.int(SHOOTER_COLORS);
+
+    if (this.isFull()) {
+      this.full = true;
+      this.over = true;
+    }
+    return {
+      popped: matched,
+      fall: [],
+      gained,
+      dropped,
+      shot: { to: landing, color },
+    };
+  }
+
+  restart(seed: number = Date.now() >>> 0): void {
+    this.rng = new Rng(seed);
+    this.board.cells.fill(0);
+    this.fillTop();
+    this.color = 1 + this.rng.int(SHOOTER_COLORS);
+    this.score = 0;
+    this.over = false;
+    this.full = false;
+    this.shots = 0;
+    this.cleared = 0;
+    this.remaining = this.cfg.timeLimit || 90;
+  }
+
+  /** 铺满顶部四排，并保证开局没有任何可以消除的群 */
+  private fillTop(): void {
+    const rows = Math.min(4, this.cfg.rows);
+    const { cols } = this.cfg;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        for (let guard = 0; guard < 32; guard++) {
+          this.board.cells[r * cols + c] = 1 + this.rng.int(SHOOTER_COLORS);
+          if (findGroup(this.board, r, c).length < 3) break;
+        }
+      }
+    }
+  }
+
+  private isFull(): boolean {
+    for (const cell of this.board.cells) if (cell === 0) return false;
+    return true;
+  }
+
+  /** 从底部中央向目标点发射，返回吸附到的空格；无落点时返回 -1 */
+  private findLanding(tx: number, ty: number): number {
+    const { rows, cols } = this.cfg;
+    const cells = this.board.cells;
+    const fromX = cols / 2;
+    const fromY = rows + 0.8;
+    let dx = tx - fromX;
+    let dy = ty - fromY;
+    const length = Math.hypot(dx, dy) || 1;
+    dx /= length;
+    dy /= length;
+
+    let px = fromX;
+    let py = fromY;
+    for (let t = 0; t < rows * 3; t += 0.05) {
+      px = fromX + dx * t;
+      py = fromY + dy * t;
+      if (py < -0.1) break;
+      if (px < 0 || px >= cols) break;
+      const r = Math.floor(py);
+      const c = Math.floor(px);
+      if (r >= 0 && r < rows && cells[r * cols + c] !== 0) break;
+    }
+
+    // 落点只能选有支撑的空格（顶排或与已有泡泡四邻接），避免泡泡悬空
+    let best = -1;
+    let bestDistance = Infinity;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (cells[r * cols + c] !== 0) continue;
+        if (r !== 0 && !this.hasNeighbor(r, c)) continue;
+        const distance = (c + 0.5 - px) ** 2 + (r + 0.5 - py) ** 2;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = r * cols + c;
+        }
+      }
+    }
+    return best;
+  }
+
+  private hasNeighbor(r: number, c: number): boolean {
+    const { rows, cols } = this.cfg;
+    const cells = this.board.cells;
+    if (r > 0 && cells[(r - 1) * cols + c] !== 0) return true;
+    if (r < rows - 1 && cells[(r + 1) * cols + c] !== 0) return true;
+    if (c > 0 && cells[r * cols + c - 1] !== 0) return true;
+    if (c < cols - 1 && cells[r * cols + c + 1] !== 0) return true;
+    return false;
+  }
+
+  /** 找出没有连到顶部一排的泡泡，全部掉落 */
+  private hanging(): number[] {
+    const { rows, cols } = this.cfg;
+    const cells = this.board.cells;
+    const seen = new Uint8Array(rows * cols);
+    const stack: number[] = [];
+    for (let c = 0; c < cols; c++) {
+      if (cells[c] !== 0) {
+        seen[c] = 1;
+        stack.push(c);
+      }
+    }
+    while (stack.length > 0) {
+      const at = stack.pop()!;
+      const r = Math.floor(at / cols);
+      const c = at % cols;
+      const neighbors = [
+        r > 0 ? at - cols : -1,
+        r < rows - 1 ? at + cols : -1,
+        c > 0 ? at - 1 : -1,
+        c < cols - 1 ? at + 1 : -1,
+      ];
+      for (const next of neighbors) {
+        if (next >= 0 && seen[next] === 0 && cells[next] !== 0) {
+          seen[next] = 1;
+          stack.push(next);
+        }
+      }
+    }
+    const dropped: number[] = [];
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i] !== 0 && seen[i] === 0) dropped.push(i);
+    }
+    return dropped;
+  }
+}
+
+export function createArcadeMode(mode: GameMode, cfg: GameConfig, seed: number): ArcadeMode | null {
+  switch (mode) {
+    case 'wrap':
+      return new WrapMode(cfg, seed);
+    case 'merge':
+      return new MergeMode(cfg, seed);
+    case 'shooter':
+      return new ShooterMode(cfg, seed);
+    default:
+      return null;
+  }
+}

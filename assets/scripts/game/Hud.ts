@@ -1,0 +1,709 @@
+import { Button, Color, Graphics, Label, Node, SafeArea, Sprite, Tween, UIOpacity, Vec2, Vec3, Widget, tween } from 'cc';
+import { GameMode, MODES } from '../core/config';
+import { DAILY_GOALS } from '../core/daily';
+import type { QuestProgress } from '../core/quests';
+import { ArtSet } from './Art';
+import {
+  ACCENT,
+  CARD,
+  INK,
+  INK_SOFT,
+  addTextShadow,
+  createButton,
+  createGlassPanel,
+  createLabel,
+  createNode,
+  createRoundRect,
+  createSprite,
+  createStretched,
+} from './ui';
+
+/** 顶部的标题和分数、底部的重新开始按钮、结束面板 */
+export class Hud {
+  readonly node: Node;
+  onRestart: () => void = () => {};
+  onDaily: () => void = () => {};
+  /** 菜单需要最新每日进度时回调，返回一行摘要 */
+  dailySummary: () => string = () => '';
+  onModeChange: (mode: GameMode) => void = () => {};
+  onMenuOpen: () => void = () => {};
+  onToggleSound: (on: boolean) => void = () => {};
+  onToggleHaptic: (on: boolean) => void = () => {};
+
+  private art: ArtSet;
+  private scoreLabel: Label;
+  private bestLabel: Label;
+  private restartButton: Node;
+  private modeButton: Node;
+  private modeLabel: Label;
+  private menu: Node | null = null;
+  private currentMode: GameMode = 'timed';
+  private soundOn = true;
+  private hapticOn = true;
+  private overlay: Node | null = null;
+  private statusLabel: Label;
+  private energyGraphics: Graphics;
+  private energyBar!: Node;
+  private energyFill: Node;
+  private readonly energyWidth = 620;
+  private readonly energyHeight = 16;
+  /** 连击数字，短时间显示后淡出 */
+  private comboLabel!: Label;
+  private comboOpacity!: UIOpacity;
+  private questLabel!: Label;
+  private questToast!: Label;
+  private questToastOpacity!: UIOpacity;
+  private frenzyLabel!: Label;
+  private frenzyOpacity!: UIOpacity;
+  /** 分数滚动的中间值，避免数字瞬间跳变 */
+  private readonly scoreValue = { v: 0 };
+  /** 当前正在滚向的目标分，避免每帧重复启动滚动 */
+  private scoreTarget = 0;
+  /** 首次进入的手势引导 */
+  private guide: Node | null = null;
+  private dailyActive = false;
+
+  constructor(root: Node, art: ArtSet) {
+    this.art = art;
+    // 整个界面避开刘海和底部横条
+    this.node = createStretched('hud', root);
+    this.node.addComponent(SafeArea);
+
+    // 顶部玻璃条：让标题和分数从背景里分离出来
+    const topGlass = this.panel('top-glass', this.node, 690, 164, false);
+    align(topGlass, { left: 24, right: 24, top: 14 });
+    topGlass.addComponent(UIOpacity).opacity = 215;
+
+    const top = createNode('top', this.node, 0, 190);
+    align(top, { left: 0, right: 0, top: 0 });
+
+    const title = createLabel('title', top, 'POP！解压星球', 34, INK);
+    align(title.node, { left: 48, top: 40 });
+    addTextShadow(title, new Color(255, 255, 255, 160), new Vec2(0, -2), 0);
+
+    const caption = createLabel('score-caption', top, '得分', 22, INK_SOFT);
+    caption.horizontalAlign = Label.HorizontalAlign.RIGHT;
+    align(caption.node, { right: 48, top: 42 });
+
+    this.scoreLabel = createLabel('score', top, '0', 58, INK);
+    this.scoreLabel.horizontalAlign = Label.HorizontalAlign.RIGHT;
+    align(this.scoreLabel.node, { right: 48, top: 66 });
+    addTextShadow(this.scoreLabel, new Color(255, 255, 255, 180), new Vec2(0, -3), 4);
+
+    // 当前模式的最高分，重开时保留比较目标
+    this.bestLabel = createLabel('best', top, '', 20, INK_SOFT);
+    this.bestLabel.horizontalAlign = Label.HorizontalAlign.RIGHT;
+    align(this.bestLabel.node, { right: 48, top: 132 });
+
+    // 连击数字放在顶栏和棋盘之间，短时间显示后淡出
+    this.comboLabel = createLabel('combo', this.node, '', 42, ACCENT);
+    this.comboLabel.node.setPosition(0, 420);
+    this.comboOpacity = this.comboLabel.node.addComponent(UIOpacity);
+    addTextShadow(this.comboLabel, new Color(255, 255, 255, 190), new Vec2(0, -3), 0);
+    this.comboLabel.node.active = false;
+
+    // 限时模式的即时任务：贴在能量条下方、棋盘上沿之上
+    this.questLabel = createLabel('quest', this.node, '', 22, INK_SOFT);
+    this.questLabel.node.setPosition(0, 380);
+    this.questLabel.node.active = false;
+
+    // 任务完成时的加时奖励，居中弹出后上飘
+    this.questToast = createLabel('quest-toast', this.node, '', 34, ACCENT);
+    this.questToast.node.setPosition(0, 300);
+    this.questToastOpacity = this.questToast.node.addComponent(UIOpacity);
+    this.questToast.node.active = false;
+
+    // 狂热时刻：暴走后短暂的双倍得分窗口
+    this.frenzyLabel = createLabel('frenzy', this.node, '', 30, ACCENT);
+    this.frenzyLabel.node.setPosition(0, 470);
+    this.frenzyOpacity = this.frenzyLabel.node.addComponent(UIOpacity);
+    this.frenzyLabel.node.active = false;
+
+    // 模式状态：限时显示倒计时，步数模式显示剩余步数，禅模式显示不限时
+    this.statusLabel = createLabel('status', top, '', 28, INK_SOFT);
+    align(this.statusLabel.node, { left: 48, top: 96 });
+
+    // 暴走能量条：消得越多充得越快，满格触发全屏暴走
+    const barBg = createRoundRect('energy-bg', this.node, this.energyWidth, this.energyHeight, 8, new Color(43, 45, 91, 45));
+    this.energyBar = barBg;
+    const barWidget = barBg.addComponent(Widget);
+    barWidget.isAlignTop = true;
+    barWidget.top = 146;
+    barWidget.isAlignHorizontalCenter = true;
+    barWidget.horizontalCenter = 0;
+
+    this.energyFill = createNode('energy-fill', barBg, this.energyWidth, this.energyHeight);
+    this.energyGraphics = this.energyFill.addComponent(Graphics);
+
+    // 底部两个按钮：切换模式 + 重新开始
+    this.modeButton = createButton('mode', this.node, 220, 80, '', 26, CARD, INK, this.art.panel);
+    this.modeLabel = this.modeButton.getChildByName('label')!.getComponent(Label)!;
+    placeBottom(this.modeButton, -120);
+    this.modeButton.on(Button.EventType.CLICK, () => this.openMenu(), this);
+
+    const restart = createButton('restart', this.node, 220, 80, '重新开始', 28, CARD, INK, this.art.panel);
+    placeBottom(restart, 120);
+    restart.on(Button.EventType.CLICK, () => this.onRestart(), this);
+    this.restartButton = restart;
+  }
+
+  setScore(score: number): void {
+    if (score <= 0) {
+      Tween.stopAllByTarget(this.scoreValue);
+      this.scoreValue.v = 0;
+      this.scoreTarget = 0;
+      this.scoreLabel.string = '0';
+      return;
+    }
+    if (score === this.scoreTarget) return;
+    this.scoreTarget = score;
+    if (score === this.scoreValue.v && this.scoreLabel.string === String(score)) return;
+    Tween.stopAllByTarget(this.scoreValue);
+    tween(this.scoreValue)
+      .to(
+        0.18,
+        { v: score },
+        {
+          easing: 'quadOut',
+          onUpdate: () => {
+            this.scoreLabel.string = String(Math.round(this.scoreValue.v));
+          },
+        },
+      )
+      .call(() => {
+        this.scoreValue.v = score;
+        this.scoreLabel.string = String(score);
+      })
+      .start();
+  }
+
+  /** 显示连击数字；2 连以下不显示，避免普通点击也弹字。停留时间略短于连击窗口 */
+  showCombo(combo: number, hold = 1.5): void {
+    if (combo < 2) return;
+    const node = this.comboLabel.node;
+    Tween.stopAllByTarget(node);
+    Tween.stopAllByTarget(this.comboOpacity);
+    node.active = true;
+    node.setScale(1.3, 1.3, 1);
+    this.comboLabel.string = `连击 ×${combo}`;
+    this.comboOpacity.opacity = 255;
+    tween(node).to(0.16, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+    tween(this.comboOpacity)
+      .delay(Math.max(0.2, hold))
+      .to(0.22, { opacity: 0 })
+      .call(() => {
+        node.active = false;
+      })
+      .start();
+  }
+
+  hideCombo(): void {
+    const node = this.comboLabel.node;
+    Tween.stopAllByTarget(node);
+    Tween.stopAllByTarget(this.comboOpacity);
+    this.comboOpacity.opacity = 0;
+    node.active = false;
+  }
+
+  /** 刷新当前任务进度；大群任务不显示累计值，只显示目标 */
+  showQuest(progress: QuestProgress): void {
+    const { spec, value } = progress;
+    const count = spec.id === 'big' ? 0 : Math.min(spec.target, value);
+    const suffix = spec.id === 'big' ? '' : `  ${count}/${spec.target}`;
+    this.questLabel.string = `目标 · ${spec.label}${suffix}   +${spec.timeBonus}s`;
+    this.questLabel.node.active = true;
+  }
+
+  hideQuest(): void {
+    this.questLabel.node.active = false;
+    this.questToast.node.active = false;
+  }
+
+  /** 任务完成：显示加时和分数奖励，随后自动淡出 */
+  showQuestComplete(seconds: number, score: number): void {
+    const node = this.questToast.node;
+    Tween.stopAllByTarget(node);
+    Tween.stopAllByTarget(this.questToastOpacity);
+    node.active = true;
+    node.setPosition(0, 300);
+    node.setScale(1.2, 1.2, 1);
+    this.questToastOpacity.opacity = 255;
+    this.questToast.string = `目标完成 +${seconds}s  +${score}`;
+    tween(node).to(0.18, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+    tween(node).delay(0.8).by(0.5, { position: new Vec3(0, 56, 0) }).start();
+    tween(this.questToastOpacity).delay(0.9).to(0.4, { opacity: 0 }).call(() => {
+      node.active = false;
+    }).start();
+  }
+
+  get frenzyVisible(): boolean {
+    return this.frenzyLabel.node.active;
+  }
+
+  /** 每帧刷新狂热倒计时；left <= 0 时隐藏 */
+  setFrenzy(left: number): void {
+    if (left <= 0) {
+      this.frenzyLabel.node.active = false;
+      return;
+    }
+    this.frenzyLabel.node.active = true;
+    this.frenzyLabel.string = `狂热双倍 ${left.toFixed(1)}s`;
+    this.frenzyLabel.color = ACCENT;
+    this.frenzyOpacity.opacity = 255;
+    // 最后两秒闪烁，提示窗口快结束
+    if (left < 2) {
+      this.frenzyOpacity.opacity = 150 + Math.round(105 * Math.abs(Math.sin(left * 9)));
+    }
+  }
+
+  /** 暴走刚触发时的全屏提示，随后由倒计时标签接管 */
+  showFrenzyStart(duration: number): void {
+    const node = this.frenzyLabel.node;
+    Tween.stopAllByTarget(node);
+    node.active = true;
+    node.setScale(1.45, 1.45, 1);
+    this.frenzyLabel.string = `狂热时刻 ${duration}s · 得分双倍`;
+    tween(node).to(0.22, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+  }
+
+  /** 首次进入的手势引导：卡片 + 脉冲圆圈，不拦截任何触摸 */
+  showGuide(text: string): void {
+    if (this.guide) return;
+    const guide = createNode('guide', this.node, 640, 320);
+    guide.setPosition(0, -330);
+
+    const card = this.panel('guide-card', guide, 560, 92, false);
+    card.setPosition(0, -50);
+    const label = createLabel('guide-text', card, text, 26, INK);
+    label.node.setPosition(0, 0);
+
+    const ring = createNode('guide-ring', guide, 140, 140);
+    ring.setPosition(0, 100);
+    const graphics = ring.addComponent(Graphics);
+    graphics.strokeColor = ACCENT;
+    graphics.lineWidth = 6;
+    graphics.circle(0, 0, 34);
+    graphics.stroke();
+    ring.setScale(0.7, 0.7, 1);
+    tween(ring)
+      .to(0.85, { scale: new Vec3(1.7, 1.7, 1) }, { easing: 'quadOut' })
+      .call(() => ring.setScale(0.7, 0.7, 1))
+      .union()
+      .repeatForever()
+      .start();
+
+    const arrow = createNode('guide-arrow', guide, 60, 60);
+    arrow.setPosition(0, 44);
+    const arrowGraphics = arrow.addComponent(Graphics);
+    arrowGraphics.fillColor = ACCENT;
+    arrowGraphics.moveTo(-13, 10);
+    arrowGraphics.lineTo(13, 10);
+    arrowGraphics.lineTo(0, -12);
+    arrowGraphics.close();
+    arrowGraphics.fill();
+
+    this.guide = guide;
+  }
+
+  hideGuide(): void {
+    if (!this.guide) return;
+    this.guide.destroy();
+    this.guide = null;
+  }
+
+  /** 顶部显示当前模式的最高分 */
+  setBest(score: number): void {
+    const caption = this.dailyActive ? '今日最佳' : '最高';
+    this.bestLabel.string = score > 0 ? `${caption} ${score}` : `${caption} —`;
+  }
+
+  /** 切换每日挑战状态；菜单每次打开时通过 dailySummary 读取最新进度 */
+  setDaily(active: boolean): void {
+    this.dailyActive = active;
+  }
+
+  /** 更新模式状态文本，danger 时用强调色（最后 10 秒 / 最后 5 步） */
+  setStatus(text: string, danger = false): void {
+    this.statusLabel.string = text;
+    this.statusLabel.color = danger ? ACCENT : INK_SOFT;
+  }
+
+  /** 选择页是否打开，用来暂停倒计时 */
+  get menuOpen(): boolean {
+    return this.menu !== null;
+  }
+
+  /** 结算面板是否打开 */
+  get resultOpen(): boolean {
+    return this.overlay !== null;
+  }
+
+  /** 首次引导是否正在显示 */
+  get guideOpen(): boolean {
+    return this.guide !== null;
+  }
+
+  /** 能量条只在消除模式显示，解压小游戏隐藏 */
+  setEnergyVisible(visible: boolean): void {
+    this.energyBar.active = visible;
+  }
+
+  /** 同步音效/震动开关的显示状态 */
+  setAudioSettings(sound: boolean, haptic: boolean): void {
+    this.soundOn = sound;
+    this.hapticOn = haptic;
+  }
+
+  /** 更新模式名，同时记录当前模式供选择面板高亮 */
+  setMode(mode: GameMode): void {
+    this.currentMode = mode;
+    const info = MODES.find((item) => item.id === mode);
+    if (info) this.modeLabel.string = this.dailyActive ? '每日挑战' : info.name;
+  }
+
+  /** 按比例填充能量条 */
+  setEnergy(value: number, max: number): void {
+    const ratio = max > 0 ? Math.max(0, Math.min(1, value / max)) : 0;
+    this.energyGraphics.clear();
+    if (ratio <= 0) return;
+    this.energyGraphics.fillColor = ACCENT;
+    this.energyGraphics.roundRect(
+      -this.energyWidth / 2,
+      -this.energyHeight / 2,
+      this.energyWidth * ratio,
+      this.energyHeight,
+      this.energyHeight / 2,
+    );
+    this.energyGraphics.fill();
+  }
+
+  /** 能量满时把条填满并弹一下，配合暴走演出 */
+  flashOverdrive(): void {
+    this.setEnergy(1, 1);
+    this.energyFill.setScale(1, 1, 1);
+    tween(this.energyFill)
+      .to(0.1, { scale: new Vec3(1.03, 1.8, 1) })
+      .to(0.16, { scale: new Vec3(1, 1, 1) })
+      .start();
+  }
+
+  showResult(
+    score: number,
+    hintText: string,
+    titleText = '时间到',
+    best = 0,
+    isNew = false,
+    againText = '再来一局',
+    dailyStars = -1,
+    daily = false,
+  ): void {
+    if (this.overlay) return;
+    this.hideCombo();
+    this.hideGuide();
+    // 结算不应和玩法菜单叠在一起
+    this.hideMenu();
+    const overlay = createStretched('overlay', this.node);
+    // 挡住下面的棋盘，不让误触
+    overlay.on(Node.EventType.TOUCH_END, () => {}, this);
+    const overlayOpacity = overlay.addComponent(UIOpacity);
+    overlayOpacity.opacity = 0;
+    tween(overlayOpacity).to(0.18, { opacity: 255 }).start();
+    this.addDim(overlay);
+
+    // 卡片背后的装饰泡泡，增加层次
+    this.addDecoBubble(overlay, 4, -175, 150, 220, 70);
+    this.addDecoBubble(overlay, 2, 185, -115, 180, 60);
+
+    const card = this.panel('card', overlay, 560, 470, false);
+    align(card, { center: true });
+    card.setScale(0.88, 0.88, 1);
+    const cardOpacity = card.addComponent(UIOpacity);
+    cardOpacity.opacity = 0;
+    tween(cardOpacity).to(0.2, { opacity: 255 }).start();
+    tween(card).to(0.28, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+
+    const badge = createRoundRect('badge', card, 190, 48, 24, ACCENT);
+    badge.setPosition(0, 178);
+    const badgeLabel = createLabel('badge-label', badge, '本局得分', 22, CARD);
+    badgeLabel.node.setPosition(0, 0);
+    addTextShadow(badgeLabel, new Color(120, 20, 50, 55), new Vec2(0, -2), 0);
+
+    const title = createLabel('title', card, titleText, 38, INK);
+    title.node.setPosition(0, 112);
+    addTextShadow(title, new Color(255, 255, 255, 170), new Vec2(0, -3), 0);
+
+    const result = createLabel('result', card, String(score), 92, INK);
+    result.node.setPosition(0, 28);
+    addTextShadow(result, new Color(255, 255, 255, 190), new Vec2(0, -4), 2);
+
+    const hint = createLabel('hint', card, hintText, 25, INK_SOFT);
+    hint.node.setPosition(0, -55);
+
+    if (daily) {
+      // 三星进度和下一档目标，给玩家明确的再开一局理由
+      const stars = createLabel('daily-stars', card, starText(dailyStars), 34, ACCENT);
+      stars.node.setPosition(0, -98);
+      const nextGoal = DAILY_GOALS[dailyStars];
+      const goalText = nextGoal ? `下一颗星：${nextGoal.score.toLocaleString()} 分` : '三个目标全部完成！';
+      const goal = createLabel('daily-goal', card, goalText, 21, INK_SOFT);
+      goal.node.setPosition(0, -126);
+    } else if (isNew) {
+      const record = createLabel('record', card, '新纪录！', 26, ACCENT);
+      record.node.setPosition(0, -100);
+    } else if (best > 0) {
+      const record = createLabel('record', card, `最高 ${best}`, 24, INK_SOFT);
+      record.node.setPosition(0, -100);
+    }
+
+    const again = createButton(
+      'again',
+      card,
+      280,
+      84,
+      againText,
+      30,
+      ACCENT,
+      CARD,
+      this.art.panelAccent,
+    );
+    again.setPosition(0, -188);
+    again.on(Button.EventType.CLICK, () => this.onRestart(), this);
+
+    this.overlay = overlay;
+    this.restartButton.active = false;
+    this.modeButton.active = false;
+  }
+
+  hideGameOver(): void {
+    if (this.overlay) {
+      this.overlay.destroy();
+      this.overlay = null;
+    }
+    this.restartButton.active = true;
+    this.modeButton.active = true;
+  }
+
+  /** 打开选择页。allowClose=false 用于首次进入，必须选一个玩法 */
+  openMenu(allowClose = true): void {
+    if (this.menu || this.overlay) return;
+    this.hideCombo();
+    this.hideGuide();
+    this.onMenuOpen();
+    const overlay = createStretched('menu-overlay', this.node);
+    overlay.on(Node.EventType.TOUCH_END, () => {}, this);
+    this.addDim(overlay);
+
+    const card = this.panel('menu-card', overlay, 660, 720, false);
+    align(card, { center: true });
+    card.setScale(0.9, 0.9, 1);
+    const cardOpacity = card.addComponent(UIOpacity);
+    cardOpacity.opacity = 0;
+    tween(cardOpacity).to(0.18, { opacity: 255 }).start();
+    tween(card).to(0.24, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+
+    const title = createLabel('menu-title', card, '选择玩法', 38, INK);
+    title.node.setPosition(0, 310);
+    addTextShadow(title, new Color(255, 255, 255, 170), new Vec2(0, -3), 0);
+    const sub = createLabel('menu-sub', card, '选一个模式开始解压', 22, INK_SOFT);
+    sub.node.setPosition(0, 268);
+
+    // 顶部两个开关：关闭后音效/震动会立即停止触发
+    const soundToggle = createButton('toggle-sound', overlay, 280, 64, '', 24, CARD, INK, this.art.panel);
+    soundToggle.setPosition(-160, 628);
+    const soundLabel = soundToggle.getChildByName('label')!.getComponent(Label)!;
+    const paintSound = () => {
+      soundLabel.string = `音效：${this.soundOn ? '开' : '关'}`;
+      soundLabel.color = this.soundOn ? INK : INK_SOFT;
+    };
+    paintSound();
+    soundToggle.on(
+      Button.EventType.CLICK,
+      () => {
+        this.soundOn = !this.soundOn;
+        paintSound();
+        this.onToggleSound(this.soundOn);
+      },
+      this,
+    );
+
+    const hapticToggle = createButton('toggle-haptic', overlay, 280, 64, '', 24, CARD, INK, this.art.panel);
+    hapticToggle.setPosition(160, 628);
+    const hapticLabel = hapticToggle.getChildByName('label')!.getComponent(Label)!;
+    const paintHaptic = () => {
+      hapticLabel.string = `震动：${this.hapticOn ? '开' : '关'}`;
+      hapticLabel.color = this.hapticOn ? INK : INK_SOFT;
+    };
+    paintHaptic();
+    hapticToggle.on(
+      Button.EventType.CLICK,
+      () => {
+        this.hapticOn = !this.hapticOn;
+        paintHaptic();
+        this.onToggleHaptic(this.hapticOn);
+      },
+      this,
+    );
+
+    // 每日挑战是限时模式的固定种子对局，放在四个常规模型上方作为主入口
+    const daily = createButton('menu-daily', card, 610, 92, '', 26, ACCENT, CARD, this.art.panelAccent);
+    daily.setPosition(0, 200);
+    const dailyTitle = createLabel('daily-title', daily, '每日挑战 · 固定棋盘', 28, CARD);
+    dailyTitle.node.setPosition(0, 16);
+    const dailyDetail = createLabel('daily-detail', daily, this.dailySummary(), 20, CARD);
+    dailyDetail.node.setPosition(0, -20);
+    daily.getChildByName('label')!.active = false;
+    daily.on(
+      Button.EventType.CLICK,
+      () => {
+        this.hideMenu();
+        this.onDaily();
+      },
+      this,
+    );
+
+    MODES.forEach((mode, index) => {
+      const current = this.currentMode === mode.id;
+      const col = index % 2;
+      const row = Math.floor(index / 2);
+      const button = createButton(
+        `menu-${mode.id}`,
+        card,
+        300,
+        140,
+        `${current ? '● ' : ''}${mode.name}\n${mode.desc}`,
+        mode.id === 'wrap' ? 22 : mode.id === 'shooter' ? 21 : 25,
+        current ? ACCENT : CARD,
+        current ? CARD : INK,
+        current ? this.art.panelAccent : this.art.panel,
+      );
+      button.setPosition(col === 0 ? -165 : 165, 72 - row * 160);
+      button.on(
+        Button.EventType.CLICK,
+        () => {
+          this.hideMenu();
+          this.onModeChange(mode.id);
+        },
+        this,
+      );
+    });
+
+    // 三星目标直接展示在菜单底部，开局前就给出明确追求
+    const goalCaption = createLabel('daily-goal-caption', card, '今日三星目标', 20, INK_SOFT);
+    goalCaption.node.setPosition(0, -196);
+    DAILY_GOALS.forEach((goal, index) => {
+      const label = createLabel(
+        `daily-goal-${index}`,
+        card,
+        `${'★'.repeat(index + 1)}  ${goal.score.toLocaleString()}`,
+        20,
+        index === 0 ? INK_SOFT : ACCENT,
+      );
+      label.node.setPosition((index - 1) * 205, -232);
+    });
+
+    if (allowClose) {
+      const close = createButton('menu-close', card, 200, 64, '取消', 26, CARD, INK, this.art.panel);
+      close.setPosition(0, -306);
+      close.on(Button.EventType.CLICK, () => this.hideMenu(), this);
+    }
+
+    this.menu = overlay;
+    this.modeButton.active = false;
+    this.restartButton.active = false;
+  }
+
+  hideMenu(): void {
+    if (!this.menu) return;
+    this.menu.destroy();
+    this.menu = null;
+    this.modeButton.active = true;
+    this.restartButton.active = true;
+  }
+
+  /** 优先用玻璃贴图；贴图没加载时退回纯色圆角，避免面板消失 */
+  private panel(name: string, parent: Node, width: number, height: number, accent: boolean): Node {
+    const frame = accent ? this.art.panelAccent : this.art.panel;
+    if (frame) return createGlassPanel(name, parent, width, height, frame).node;
+    return createRoundRect(name, parent, width, height, 28, accent ? ACCENT : CARD);
+  }
+
+  private addDecoBubble(
+    parent: Node,
+    color: number,
+    x: number,
+    y: number,
+    size: number,
+    opacity: number,
+  ): void {
+    const frame = this.art.bubbles[color];
+    if (!frame) return;
+    const sprite = createSprite('deco-bubble', parent, frame, size, size);
+    sprite.node.setPosition(x, y, 0);
+    sprite.node.addComponent(UIOpacity).opacity = opacity;
+  }
+
+  /** 半透明深色遮罩 */
+  private addDim(overlay: Node): void {
+    const dim = createStretched('dim', overlay);
+    const opacity = dim.addComponent(UIOpacity);
+    opacity.opacity = 140;
+    const sprite = dim.addComponent(Sprite);
+    sprite.sizeMode = Sprite.SizeMode.CUSTOM;
+    sprite.spriteFrame = this.art.white;
+    sprite.color = new Color(30, 32, 70, 255);
+  }
+}
+
+function starText(stars: number): string {
+  const filled = Math.max(0, Math.min(3, stars));
+  return '★'.repeat(filled) + '☆'.repeat(3 - filled);
+}
+
+interface AlignOptions {
+  left?: number;
+  right?: number;
+  top?: number;
+  bottom?: number;
+  center?: boolean;
+}
+
+/** 用 Widget 把节点贴到父节点的某个边上。ALWAYS 保证文字长度变化后仍然对齐 */
+function align(node: Node, options: AlignOptions): void {
+  const widget = node.addComponent(Widget);
+  widget.alignMode = Widget.AlignMode.ALWAYS;
+  if (options.left !== undefined) {
+    widget.isAlignLeft = true;
+    widget.left = options.left;
+  }
+  if (options.right !== undefined) {
+    widget.isAlignRight = true;
+    widget.right = options.right;
+  }
+  if (options.top !== undefined) {
+    widget.isAlignTop = true;
+    widget.top = options.top;
+  }
+  if (options.bottom !== undefined) {
+    widget.isAlignBottom = true;
+    widget.bottom = options.bottom;
+  }
+  if (options.center) {
+    widget.isAlignHorizontalCenter = true;
+    widget.isAlignVerticalCenter = true;
+    widget.horizontalCenter = 0;
+    widget.verticalCenter = 0;
+  } else if (options.bottom !== undefined) {
+    widget.isAlignHorizontalCenter = true;
+    widget.horizontalCenter = 0;
+  }
+}
+
+/** 贴底并水平偏移，用于并排的两个按钮 */
+function placeBottom(node: Node, offsetX: number): void {
+  const widget = node.addComponent(Widget);
+  widget.alignMode = Widget.AlignMode.ALWAYS;
+  widget.isAlignBottom = true;
+  widget.bottom = 44;
+  widget.isAlignHorizontalCenter = true;
+  widget.horizontalCenter = offsetX;
+}

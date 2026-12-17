@@ -1,0 +1,860 @@
+import {
+  _decorator,
+  Component,
+  Game,
+  Node,
+  ResolutionPolicy,
+  Sprite,
+  UIOpacity,
+  Vec3,
+  Widget,
+  game,
+  sys,
+  tween,
+  view,
+} from 'cc';
+import { ArcadeMode, ArcadeTurn, createArcadeMode } from '../core/arcade';
+import type { WrapSpecial } from '../core/arcade';
+import { ComboTracker, comboPitchLevel, comboScoreMultiplier, TIMED_COMBO_WINDOW } from '../core/combo';
+import { DEFAULT_CONFIG, GameMode, isPopMode, modeInfo } from '../core/config';
+import { PopEngine } from '../core/engine';
+import { QuestTracker } from '../core/quests';
+import {
+  DailyState,
+  dailyChallenge,
+  dailyStars,
+  parseDailyState,
+  recordDailyResult,
+  serializeDailyState,
+  shiftDateKey,
+  todayProgress,
+} from '../core/daily';
+import { ArtSet, loadArt } from './Art';
+import { BoardView } from './BoardView';
+import { FxLayer } from './FxLayer';
+import { Haptics } from './Haptics';
+import { Hud } from './Hud';
+import { Sfx } from './Sfx';
+import { TurnAnimator } from './TurnAnimator';
+import { ACCENT, INK_SOFT, createGlassPanel, createSprite, createStretched } from './ui';
+
+const { ccclass } = _decorator;
+
+/** 设计分辨率：宽度固定为 750，高度随屏幕比例变化，750×1334 是 9:16 的基准 */
+const DESIGN_WIDTH = 750;
+const DESIGN_HEIGHT = 1334;
+/** 顶栏和底栏各占的高度，棋盘放在两者之间 */
+const TOP_BAR = 190;
+const BOTTOM_BAR = 160;
+
+const KEY_SOUND = 'pop.sound';
+const KEY_HAPTIC = 'pop.haptic';
+const KEY_GUIDE = 'pop.guide.seen';
+const KEY_BEST_PREFIX = 'pop.best.';
+const KEY_DAILY = 'pop.daily.v1';
+const NO_SPECIALS: ReadonlyMap<number, WrapSpecial> = new Map();
+
+/** 读取开关，默认开启；存储不可用时也不影响启动 */
+function readToggle(key: string): boolean {
+  try {
+    return sys.localStorage.getItem(key) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function saveToggle(key: string, on: boolean): void {
+  try {
+    sys.localStorage.setItem(key, on ? '1' : '0');
+  } catch {
+    // 存储失败时只影响下次启动的记忆，不影响本次开关
+  }
+}
+
+/** 读取一次性标记（例如首次引导是否已经看过） */
+function readFlag(key: string): boolean {
+  try {
+    return sys.localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveFlag(key: string): void {
+  try {
+    sys.localStorage.setItem(key, '1');
+  } catch {
+    // 存储失败只会导致下次再引导一次
+  }
+}
+
+/** 读取某个模式的最高分；存储不可用或数据异常时按 0 处理 */
+function readBest(mode: GameMode): number {
+  try {
+    const raw = sys.localStorage.getItem(KEY_BEST_PREFIX + mode);
+    const value = raw === null ? 0 : Number.parseInt(raw, 10);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** 读取每日挑战存档；损坏或不可用时当作从未参与 */
+function readDailyState(): DailyState {
+  try {
+    return parseDailyState(sys.localStorage.getItem(KEY_DAILY));
+  } catch {
+    return parseDailyState(null);
+  }
+}
+
+function saveBest(mode: GameMode, score: number): void {
+  try {
+    sys.localStorage.setItem(KEY_BEST_PREFIX + mode, String(score));
+  } catch {
+    // 存储失败不阻断结算
+  }
+}
+
+/** 游戏入口：搭建界面，把逻辑引擎和显示连起来 */
+@ccclass('GameApp')
+export class GameApp extends Component {
+  private engine: PopEngine | null = null;
+  private arcade: ArcadeMode | null = null;
+  private board: BoardView | null = null;
+  private hud: Hud | null = null;
+  private animator: TurnAnimator | null = null;
+  private fx: FxLayer | null = null;
+  private sfx: Sfx | null = null;
+  private readonly haptics = new Haptics();
+  /** 正在播放一个回合的动画 */
+  private busy = false;
+  /** 入场动画期间锁定计时和输入，播完才开始本局 */
+  private introLocked = false;
+  /** 动画期间缓存的一次点击，播完立刻补上，避免连点被吞 */
+  private queuedTap = -1;
+  /** 菜单打开期间产生的结算，等菜单关闭后再展示 */
+  private pendingResult: {
+    score: number;
+    hint: string;
+    title: string;
+    isNew: boolean;
+    againText: string;
+    dailyStars: number;
+  } | null = null;
+  /** 即时反馈玩法的震动节流时间戳 */
+  private lastInstantHaptic = 0;
+  /** 当前玩法模式 */
+  private mode: GameMode = 'timed';
+  /** 单局剩余时间（秒），仅限时模式使用 */
+  private remaining = 0;
+  /** 当前模式的最高分 */
+  private best = 0;
+  /** 本局是否已经弹出结算，防止 update 每帧重复触发 */
+  private finished = false;
+  /** 每开一局加一，用来作废上一局还没播完的动画 */
+  private session = 0;
+  private soundOn = true;
+  private hapticOn = true;
+  /** 连续有效消除的连击计数 */
+  private readonly combo = new ComboTracker();
+  /** 限时模式专用：动画结束后才开始计连击窗口 */
+  private readonly timedCombo = new ComboTracker(TIMED_COMBO_WINDOW);
+  private quests = new QuestTracker();
+  /** 是否正在玩今日挑战；它复用限时模式，但使用当天固定种子 */
+  private daily = false;
+  private dailyState: DailyState = readDailyState();
+  /** 切到后台时暂停计时，避免回来直接少一大截时间 */
+  private hidden = false;
+  /** 首次进入的手势引导是否已经看过 */
+  private guideSeen = readFlag(KEY_GUIDE);
+  /** 首次搭建界面时先不弹引导，等玩家从选择页进入游戏再弹 */
+  private initializing = true;
+
+  onLoad(): void {
+    view.setDesignResolutionSize(DESIGN_WIDTH, DESIGN_HEIGHT, ResolutionPolicy.FIXED_WIDTH);
+    game.on(Game.EVENT_HIDE, this.handleHide, this);
+    game.on(Game.EVENT_SHOW, this.handleShow, this);
+    const sfx = new Sfx(this.node);
+    this.sfx = sfx;
+    this.soundOn = readToggle(KEY_SOUND);
+    this.hapticOn = readToggle(KEY_HAPTIC);
+    sfx.enabled = this.soundOn;
+    this.haptics.enabled = this.hapticOn;
+    void sfx.load();
+    loadArt().then((art) => this.setup(art, sfx));
+  }
+
+  onDestroy(): void {
+    game.off(Game.EVENT_HIDE, this.handleHide, this);
+    game.off(Game.EVENT_SHOW, this.handleShow, this);
+  }
+
+  private handleHide(): void {
+    this.hidden = true;
+    this.sfx?.suspend();
+  }
+
+  private handleShow(): void {
+    this.hidden = false;
+    this.queuedTap = -1;
+  }
+
+  private setup(art: ArtSet, sfx: Sfx): void {
+    const root = this.node;
+
+    const background = createStretched('background', root);
+    const bgSprite = background.addComponent(Sprite);
+    bgSprite.sizeMode = Sprite.SizeMode.CUSTOM;
+    bgSprite.spriteFrame = art.background;
+    this.addAmbientBubbles(root, art);
+
+    const side = Math.min(
+      DESIGN_WIDTH - 60,
+      view.getVisibleSize().height - TOP_BAR - BOTTOM_BAR,
+    );
+    const board = new BoardView(root, side, DEFAULT_CONFIG.rows, DEFAULT_CONFIG.cols, art);
+    // 棋盘底下垫一层玻璃托盘，让泡泡和背景之间多一层空间
+    if (art.panel) {
+      const tray = createGlassPanel('board-tray', board.node, side + 26, side + 26, art.panel);
+      tray.node.setSiblingIndex(0);
+      tray.node.addComponent(UIOpacity).opacity = 175;
+    }
+    // 棋盘在顶栏和底栏之间垂直居中
+    const widget = board.node.addComponent(Widget);
+    widget.isAlignHorizontalCenter = true;
+    widget.isAlignVerticalCenter = true;
+    widget.horizontalCenter = 0;
+    widget.verticalCenter = (TOP_BAR - BOTTOM_BAR) / 2;
+
+    const hud = new Hud(root, art);
+    const animator = new TurnAnimator(
+      board,
+      () => hud.setScore(this.engine?.score ?? 0),
+      art,
+      sfx,
+      this.haptics,
+    );
+    animator.onOverdrive = () => {
+      // 暴走瞬间把能量条充满并弹一下
+      hud.flashOverdrive();
+    };
+    animator.onReshuffle = () => {
+      const engine = this.engine;
+      if (!engine) return;
+      board.clear();
+      board.sync(engine.board, true);
+    };
+
+    this.board = board;
+    this.hud = hud;
+    this.animator = animator;
+
+    hud.setAudioSettings(this.soundOn, this.hapticOn);
+    hud.onToggleSound = (on) => {
+      this.soundOn = on;
+      sfx.enabled = on;
+      saveToggle(KEY_SOUND, on);
+    };
+    hud.onToggleHaptic = (on) => {
+      this.hapticOn = on;
+      this.haptics.enabled = on;
+      saveToggle(KEY_HAPTIC, on);
+    };
+    this.fx = new FxLayer(board.node, art);
+    board.onCellTap = (index) => void this.handleTap(index);
+    board.onCellDrag = (index) => void this.handleTap(index);
+    hud.onRestart = () => {
+      sfx.play('button', 0.6);
+      this.haptics.vibrate('light');
+      this.newGame();
+    };
+    hud.onModeChange = (mode) => {
+      sfx.play('button', 0.6);
+      this.haptics.vibrate('light');
+      this.newGame(mode, false);
+    };
+    hud.onDaily = () => {
+      sfx.play('button', 0.6);
+      this.haptics.vibrate('medium');
+      this.newGame('timed', true);
+    };
+    hud.dailySummary = () => this.dailySummary();
+    hud.onMenuOpen = () => {
+      // 菜单打开后不再回放入场/动画期间缓存的点击
+      this.queuedTap = -1;
+      this.hud?.hideGuide();
+    };
+    this.newGame();
+    // 进入小游戏先展示玩法选择页
+    hud.openMenu(false);
+    this.initializing = false;
+  }
+
+  /** 消除模式只有限时一种；每日挑战使用当天日期作为固定种子 */
+  private createEngine(mode: GameMode, daily: boolean): PopEngine {
+    const seed = daily ? dailyChallenge().seed : Date.now() >>> 0;
+    return new PopEngine(
+      {
+        ...DEFAULT_CONFIG,
+        timeLimit: modeInfo(mode).timeLimit,
+      },
+      seed,
+    );
+  }
+
+  private newGame(mode: GameMode = this.mode, daily = this.daily): void {
+    if (!this.board || !this.hud) return;
+    this.session++;
+    this.busy = true;
+    this.introLocked = true;
+    this.queuedTap = -1;
+    this.pendingResult = null;
+    this.finished = false;
+    this.mode = mode;
+    this.daily = mode === 'timed' && daily;
+    this.combo.reset();
+    this.timedCombo.reset();
+    this.quests.reset();
+    const info = modeInfo(mode);
+    this.hud.hideMenu();
+    this.hud.hideGameOver();
+    this.hud.hideCombo();
+    this.hud.hideGuide();
+
+    if (isPopMode(mode)) {
+      this.arcade = null;
+      this.engine = this.createEngine(mode, this.daily);
+      this.hud.setEnergyVisible(true);
+      this.hud.setEnergy(0, this.engine.cfg.energyMax);
+      this.hud.showQuest(this.quests.current);
+    } else {
+      this.engine = null;
+      this.arcade = createArcadeMode(
+        mode,
+        { ...DEFAULT_CONFIG, timeLimit: info.timeLimit },
+        Date.now() >>> 0,
+      );
+      this.hud.setEnergyVisible(false);
+      this.hud.setEnergy(0, 1);
+      this.hud.hideQuest();
+      this.hud.setFrenzy(0);
+    }
+
+    this.remaining = info.timeLimit;
+    this.best = this.daily
+      ? todayProgress(this.dailyState, dailyChallenge().key).best
+      : readBest(mode);
+    this.hud.setDaily(this.daily);
+    this.hud.setMode(mode);
+    this.hud.setScore(0);
+    this.hud.setBest(this.best);
+    this.refreshStatus();
+    this.board.clear();
+    this.board.highlight([]);
+    this.board.setDragMode(mode === 'wrap');
+    this.board.setSpecials(NO_SPECIALS);
+    const state = this.engine ? this.engine.board : this.arcade!.board;
+    this.board.sync(state, true);
+
+    const session = this.session;
+    const introDuration = this.board.introDuration;
+    this.scheduleOnce(() => {
+      if (session === this.session) {
+        this.busy = false;
+        this.introLocked = false;
+        // 入场期间的误触不带到第一个回合
+        this.queuedTap = -1;
+      }
+    }, introDuration);
+    if (!this.initializing) this.maybeShowGuide();
+  }
+
+  /** 顶部状态：消除模式显示倒计时，解压玩法用各自的模式文本 */
+  private refreshStatus(): void {
+    const { hud, arcade } = this;
+    if (!hud) return;
+    if (arcade) {
+      const status = arcade.status();
+      hud.setStatus(status.text, status.danger);
+      return;
+    }
+    hud.setStatus(`${Math.max(0, Math.ceil(this.remaining))}s`, this.remaining <= 10);
+  }
+
+  /** 倒计时按真实时间流逝，动画期间也不停表；选择页和结算期间暂停 */
+  update(dt: number): void {
+    const { engine, hud, arcade } = this;
+    if (!hud) return;
+    // 切到后台时完全不推进计时，回来后也不会被一帧的大 dt 吃掉时间
+    if (this.hidden) return;
+    if (hud.menuOpen) {
+      this.queuedTap = -1;
+      return;
+    }
+    if (this.pendingResult) {
+      this.flushPendingResult();
+      return;
+    }
+    // 入场动画期间输入锁着，计时也不应该先跑
+    if (this.introLocked) return;
+    // 首次引导还没消失时先不开始计时，让新玩家看完再玩
+    if (hud.guideOpen) {
+      this.queuedTap = -1;
+      return;
+    }
+
+    // 一帧最多推进 0.1 秒，避免卡顿或回前台时瞬间掉大量时间
+    const step = Math.min(dt, 0.1);
+
+    if (arcade) {
+      if (!arcade.over) {
+        arcade.update(step);
+        // 泡泡纸的凹坑回弹由逻辑层计时，这里把新泡泡用快速弹入补到棋盘上
+        if (this.mode === 'wrap' && this.board) {
+          this.board.sync(arcade.board, true, true);
+          this.board.setSpecials(arcade.specials?.() ?? NO_SPECIALS);
+        }
+        // 动画期间分数等演出结束再跳，倒计时保持实时
+        if (!this.busy) hud.setScore(arcade.score);
+        this.refreshStatus();
+      }
+      // 泡泡纸捏完整张后先播庆祝，再由 playWrapTurn 延迟结算
+      if (arcade.over && this.mode !== 'wrap') this.finishArcade();
+      return;
+    }
+
+    if (!engine || engine.isOver) return;
+
+    // 狂热时间只算玩家可操作的时间，动画演出期间冻结，避免大招被动画吃掉
+    if (!this.busy) {
+      engine.update(step);
+      if (engine.frenzyLeft > 0) {
+        hud.setFrenzy(engine.frenzyLeft);
+      } else if (hud.frenzyVisible) {
+        hud.setFrenzy(0);
+      }
+    }
+
+    this.remaining = Math.max(0, this.remaining - step);
+    this.refreshStatus();
+    // 动画期间先不结束：这一回合的任务可能奖励加时，等结算后再判断
+    if (this.remaining <= 0 && !this.busy) {
+      engine.endRun('time');
+      this.showRunResult(engine.score, `暴走 ${engine.overdriveCount} 次`, '时间到');
+    }
+  }
+
+  private async handleTap(index: number): Promise<void> {
+    const { engine, arcade, board, hud, animator } = this;
+    if (!board || !hud || !animator) return;
+    // 菜单打开时暂停玩法，任何点击都不进入游戏
+    if (hud.menuOpen) return;
+    // 消除模式动画期间缓存最后一次点击，播完立刻补上
+    if (this.busy) {
+      if (engine && !arcade && !this.introLocked) {
+        // 保留动画期间的最后一次点击；回合结束后由调用方立即补打
+        this.queuedTap = index;
+      }
+      return;
+    }
+    if (this.mode === 'timed' && this.remaining <= 0) return;
+
+    if (arcade) {
+      if (arcade.over) return;
+      const turn = arcade.tap(index);
+      if (!turn) {
+        // 泡泡纸拖过凹坑是正常情况，不发声也不震动
+        if (this.mode !== 'wrap') {
+          this.sfx?.play('tap', 0.3);
+          this.haptics.vibrate('light');
+          board.highlight(arcade.selection?.() ?? []);
+        }
+        // 射击无落点会直接把棋盘判满，这里立即结算，不依赖下一帧
+        if (arcade.over) this.finishArcade();
+        return;
+      }
+      board.highlight([]);
+      this.dismissGuide();
+      const didPop = turn.popped.length > 0 || (turn.dropped?.length ?? 0) > 0;
+      const combo = turn.wrap?.combo ?? (didPop ? this.combo.hit(this.now()) : this.combo.current);
+      if (didPop) hud.showCombo(combo);
+      await this.playArcadeTurn(turn, combo);
+      return;
+    }
+
+    if (!engine || engine.isOver) return;
+
+    const session = this.session;
+    const cols = engine.cfg.cols;
+    const row = Math.floor(index / cols);
+    const col = index % cols;
+
+    this.dismissGuide();
+    // 连击从本次回合动画开始前计一次；窗口在动画结束后才重新计时
+    const combo = this.timedCombo.hit(this.now());
+    const multiplier = comboScoreMultiplier(combo, engine.cfg.comboBonusMax);
+    // 刚触发暴走的这一回合仍按普通倍率结算，下一回合才享受狂热双倍
+    const result = engine.tap(row, col, multiplier);
+    if (!result) {
+      // 无效点击撤销本次连击计数，且不改变上一次有效消除的时间
+      this.timedCombo.undoHit();
+      this.sfx?.play('tap', 0.3);
+      this.haptics.vibrate('light');
+      board.refuse(index);
+      return;
+    }
+
+    hud.showCombo(combo, TIMED_COMBO_WINDOW - 0.7);
+    this.sfx?.play('tap', 0.5);
+    this.sfx?.playCombo(comboPitchLevel(combo), 0.35);
+    this.busy = true;
+    await animator.play(result, () => session !== this.session, combo);
+    if (session !== this.session) return;
+    this.busy = false;
+    this.timedCombo.refresh(this.now());
+    hud.setEnergy(engine.energy, engine.cfg.energyMax);
+
+    // 即时任务：只统计限时模式，完成后立刻加时并更新下一个目标
+    const completed = this.quests.record({
+      popped: result.popped,
+      chains: result.chains,
+      initialGroup: result.initialGroup,
+    });
+    for (const quest of completed) {
+      this.remaining += quest.timeBonus;
+      engine.score += quest.scoreBonus;
+      hud.showQuestComplete(quest.timeBonus, quest.scoreBonus);
+      this.sfx?.play('chain', 0.9);
+      this.haptics.vibrate('medium');
+    }
+    hud.showQuest(this.quests.current);
+    hud.setScore(engine.score);
+    if (result.overdrive) hud.showFrenzyStart(engine.cfg.frenzyDuration);
+    this.refreshStatus();
+
+    // 无棋可走优先按「结束」处理；否则检查动画期间耗尽的时间是否被任务加时救回
+    if (engine.isOver || this.remaining <= 0) {
+      if (!engine.isOver) engine.endRun('time');
+      this.queuedTap = -1;
+      this.showRunResult(
+        engine.score,
+        `暴走 ${engine.overdriveCount} 次`,
+        engine.endReason === 'dead' ? '无棋可走' : '时间到',
+      );
+      return;
+    }
+
+    // 任务加时可能把已经到 0 的时间拉回来：本局继续，不弹结算
+    // 演出期间如果打开了菜单，丢弃缓存点击，避免菜单背后继续操作
+    if (hud.menuOpen) {
+      this.queuedTap = -1;
+      return;
+    }
+
+    const next = this.queuedTap;
+    this.queuedTap = -1;
+    if (next >= 0) void this.handleTap(next);
+  }
+
+  /** 解压玩法统一播放：发射 → 消除 → 掉落 → 下补 → 同步 */
+  private async playArcadeTurn(turn: ArcadeTurn, combo = 1): Promise<void> {
+    const { board, hud, arcade } = this;
+    if (!board || !hud || !arcade) return;
+    if (turn.wrap) {
+      this.playWrapTurn(turn, combo);
+      return;
+    }
+    if (arcade.instant) {
+      this.playInstantTurn(turn, combo);
+      return;
+    }
+    const session = this.session;
+    this.busy = true;
+    board.highlight([]);
+
+    if (turn.shot) {
+      this.sfx?.play('tap', 0.4);
+      this.haptics.vibrate('light');
+      await board.shoot(turn.shot.color, turn.shot.to);
+      if (session !== this.session) return;
+    }
+
+    if (turn.popped.length > 0) {
+      const center = this.centroid(turn.popped);
+      const strong = turn.popped.length >= 4;
+      if (center && this.fx) {
+        if (strong) {
+          this.fx.rainbowBurst(center);
+          this.fx.shake(8);
+          this.sfx?.playCombo(comboPitchLevel(combo), 0.6);
+          this.sfx?.play('super');
+          this.haptics.vibrate('heavy');
+        } else {
+          this.fx.popBurst(center, turn.popped.length >= 2);
+          this.sfx?.playCombo(comboPitchLevel(combo), 0.8);
+          this.haptics.vibrate('light');
+        }
+        if (turn.gained > 0) {
+          this.fx.floatText(center, `+${turn.gained}`, strong ? 46 : 34, INK_SOFT);
+        }
+      }
+      await board.playPop(turn.popped);
+      if (session !== this.session) return;
+    }
+
+    if (turn.dropped && turn.dropped.length > 0) {
+      const center = this.centroid(turn.dropped);
+      if (center && this.fx) {
+        this.fx.floatText(center, `掉落 ${turn.dropped.length} 个`, 34, INK_SOFT);
+      }
+      await board.drop(turn.dropped);
+      if (session !== this.session) return;
+    }
+
+    if (turn.fall.length > 0) await board.playFall(turn.fall);
+    if (session !== this.session) return;
+    board.sync(arcade.board, true);
+    this.busy = false;
+    hud.setScore(arcade.score);
+    this.refreshStatus();
+    if (arcade.over) this.finishArcade();
+  }
+
+  /** 无限泡泡纸：捏破留凹坑，下一帧由 sync 把回弹的新泡泡弹出来 */
+  private playWrapTurn(turn: ArcadeTurn, combo: number): void {
+    const { board, hud, arcade } = this;
+    if (!board || !hud || !arcade || !turn.wrap) return;
+    const info = turn.wrap;
+
+    if (turn.popped.length > 0) {
+      for (const index of turn.popped.slice(0, 18)) this.fx?.dent(board.localPositionOf(index));
+      const center = this.centroid(turn.popped);
+      if (center && this.fx) {
+        if (info.special === 'rainbow') {
+          this.fx.rainbowBurst(center);
+          this.fx.shake(6);
+        } else if (info.special) {
+          this.fx.popBurst(center, true);
+          this.fx.shake(4);
+        } else {
+          this.fx.popBurst(center, turn.popped.length >= 4);
+        }
+        if (info.special || turn.popped.length >= 4) {
+          this.fx.floatText(center, `+${turn.gained}`, info.special ? 44 : 32, INK_SOFT);
+        }
+        if (info.combo >= 3 && info.combo % 5 === 0) this.fx.comboRipple(center, info.combo);
+      }
+      if (info.special) {
+        this.sfx?.play('super');
+        this.haptics.vibrate('heavy');
+      } else {
+        this.sfx?.playCombo(comboPitchLevel(combo), 0.5);
+        const now = Date.now();
+        if (now - this.lastInstantHaptic >= 120) {
+          this.lastInstantHaptic = now;
+          this.haptics.vibrate('light');
+        }
+      }
+      board.instantPop(turn.popped);
+      board.setSpecials(arcade.specials?.() ?? NO_SPECIALS);
+    }
+
+    hud.setScore(arcade.score);
+    this.refreshStatus();
+
+    if (info.sheetCleared) {
+      const center = this.centroid(turn.popped);
+      if (center && this.fx) {
+        this.fx.rainbowBurst(center);
+        this.fx.shake(10);
+        this.fx.floatText(center, '本张完成！', 48, ACCENT);
+      }
+      this.sfx?.play('super');
+      this.haptics.vibrate('heavy');
+      this.scheduleOnce(() => {
+        if (this.arcade?.over) this.finishArcade();
+      }, 0.65);
+    }
+  }
+
+  /** 即时反馈玩法：不锁输入、不播下落动画，补位泡泡直接刷新出来 */
+  private playInstantTurn(turn: ArcadeTurn, combo = 1): void {
+    const { board, hud, arcade } = this;
+    if (!board || !hud || !arcade) return;
+    if (turn.popped.length > 0) {
+      const center = this.centroid(turn.popped);
+      if (center && this.fx) {
+        this.fx.popBurst(center, false);
+        if (turn.gained > 0) this.fx.floatText(center, `+${turn.gained}`, 34, INK_SOFT);
+      }
+      this.sfx?.playCombo(comboPitchLevel(combo), 0.5);
+      board.instantPop(turn.popped);
+    }
+    board.sync(arcade.board, false);
+    hud.setScore(arcade.score);
+    this.refreshStatus();
+    const now = Date.now();
+    if (now - this.lastInstantHaptic >= 120) {
+      this.lastInstantHaptic = now;
+      this.haptics.vibrate('light');
+    }
+    if (arcade.over) this.finishArcade();
+  }
+
+  private centroid(cells: number[]): Vec3 | null {
+    if (!this.board || cells.length === 0) return null;
+    const sum = new Vec3();
+    for (const index of cells) sum.add(this.board.localPositionOf(index));
+    return sum.multiplyScalar(1 / cells.length);
+  }
+
+  /** 连击使用的时间戳，统一用秒，和 ComboTracker 的窗口保持一致 */
+  private now(): number {
+    return Date.now() / 1000;
+  }
+
+  /** 第一次成功消除后收起引导，之后不再弹出 */
+  private dismissGuide(): void {
+    if (this.guideSeen) return;
+    this.guideSeen = true;
+    saveFlag(KEY_GUIDE);
+    this.hud?.hideGuide();
+  }
+
+  private maybeShowGuide(): void {
+    if (this.guideSeen || !this.hud || this.hud.menuOpen || this.hud.resultOpen) return;
+    this.hud.showGuide(this.guideText(this.mode));
+  }
+
+  private guideText(mode: GameMode): string {
+    switch (mode) {
+      case 'wrap':
+        return '按住拖动，连续捏破';
+      case 'merge':
+        return '点两个相邻同级泡泡合成';
+      case 'shooter':
+        return '点上方空位发射泡泡';
+      default:
+        return '点 2 个以上同色泡泡';
+    }
+  }
+
+  private finishArcade(): void {
+    const { arcade, hud } = this;
+    // 动画播放中先不结算，等这一回合播完再弹
+    if (!arcade || !hud || this.busy || this.finished) return;
+    this.showRunResult(arcade.score, arcade.resultHint(), arcade.resultTitle);
+  }
+
+  /** 结算：更新并保存最高分，结算面板显示新纪录或历史最高 */
+  private showRunResult(score: number, hint: string, title: string): void {
+    const { hud } = this;
+    if (!hud || this.finished || this.pendingResult) return;
+
+    // 最高分在终局时立即落盘，避免玩家在菜单里直接切模式而丢记录
+    let isNew = score > this.best;
+    let stars = 0;
+    if (this.daily) {
+      // 每日挑战只更新今天的最佳与星级，不污染普通限时模式的最高分
+      const today = dailyChallenge();
+      const next = recordDailyResult(
+        this.dailyState,
+        today.key,
+        shiftDateKey(today.key, -1),
+        score,
+      );
+      this.dailyState = next;
+      // 结算展示本局星级；存档里的 todayStars 仍保留历史最高星
+      stars = dailyStars(score);
+      isNew = score > this.best;
+      this.best = todayProgress(next, today.key).best;
+      try {
+        sys.localStorage.setItem(KEY_DAILY, serializeDailyState(next));
+      } catch {
+        // 存储不可用时本局仍可结算，只是无法保留连续天数
+      }
+    } else if (isNew) {
+      this.best = score;
+      saveBest(this.mode, score);
+    }
+    const againText = this.mode === 'wrap' ? '再来一张' : '再来一局';
+    const resultTitle = this.daily ? '今日挑战完成' : title;
+
+    // 选择页打开时不叠结算，等玩家关掉菜单后再展示
+    if (hud.menuOpen) {
+      this.pendingResult = { score, hint, title: resultTitle, isNew, againText, dailyStars: stars };
+      return;
+    }
+    this.finished = true;
+    this.sfx?.play('gameover', 0.9);
+    hud.setBest(this.best);
+    hud.showResult(score, hint, resultTitle, this.best, isNew, againText, stars, this.daily);
+  }
+
+  /** 菜单上的每日挑战摘要：日期、今日星级和连续参与天数 */
+  private dailySummary(): string {
+    const today = dailyChallenge();
+    const progress = todayProgress(this.dailyState, today.key);
+    const stars = '★'.repeat(progress.stars) + '☆'.repeat(3 - progress.stars);
+    const playedToday = this.dailyState.lastDate === today.key;
+    const playedYesterday = this.dailyState.lastDate === shiftDateKey(today.key, -1);
+    const streak = playedToday
+      ? `连续 ${this.dailyState.streak} 天`
+      : playedYesterday
+        ? `昨日已连 ${this.dailyState.streak} 天`
+        : '今天还没玩';
+    return `${today.label}  ${stars}  ·  ${streak}`;
+  }
+
+  private flushPendingResult(): void {
+    const pending = this.pendingResult;
+    const { hud } = this;
+    if (!pending || !hud) return;
+    this.pendingResult = null;
+    this.finished = true;
+    this.sfx?.play('gameover', 0.9);
+    hud.setBest(this.best);
+    hud.showResult(
+      pending.score,
+      pending.hint,
+      pending.title,
+      this.best,
+      pending.isNew,
+      pending.againText,
+      pending.dailyStars,
+      this.daily,
+    );
+  }
+
+  /** 背景里的漂浮泡泡，给画面增加一点纵深和呼吸感 */
+  private addAmbientBubbles(root: Node, art: ArtSet): void {
+    const specs = [
+      { color: 4, x: -300, y: 430, size: 210, opacity: 55, drift: 18, duration: 4.2 },
+      { color: 2, x: 310, y: 300, size: 150, opacity: 45, drift: 14, duration: 3.4 },
+      { color: 1, x: -280, y: -390, size: 190, opacity: 40, drift: 16, duration: 3.8 },
+      { color: 3, x: 320, y: -430, size: 170, opacity: 38, drift: 12, duration: 4.6 },
+    ];
+    for (const spec of specs) {
+      const frame = art.bubbles[spec.color];
+      if (!frame) continue;
+      const sprite = createSprite('ambient-bubble', root, frame, spec.size, spec.size);
+      sprite.node.setPosition(spec.x, spec.y, 0);
+      sprite.node.addComponent(UIOpacity).opacity = spec.opacity;
+      tween(sprite.node)
+        .to(
+          spec.duration,
+          { position: new Vec3(spec.x, spec.y + spec.drift, 0) },
+          { easing: 'sineInOut' },
+        )
+        .to(
+          spec.duration,
+          { position: new Vec3(spec.x, spec.y - spec.drift, 0) },
+          { easing: 'sineInOut' },
+        )
+        .union()
+        .repeatForever()
+        .start();
+    }
+  }
+}

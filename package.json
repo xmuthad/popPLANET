@@ -1,0 +1,23 @@
+{
+  "name": "pop-planet",
+  "uuid": "5f3c1a62-8e4d-4b7a-9c15-2d6e0f7ab318",
+  "creator": {
+    "version": "3.8.8"
+  },
+  "description": "POP！解压星球 - 抖音小游戏",
+  "private": true,
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.cocos.json",
+    "sim": "tsx tools/simulate.ts",
+    "art": "node tools/gen-bubbles.mjs",
+    "audio": "node tools/gen-audio.mjs",
+    "build:douyin": "/Applications/Cocos/Creator/3.8.8/CocosCreator.app/Contents/MacOS/CocosCreator --project . --build \"configPath=./build-configs/bytedance-mini-game.json\""
+  },
+  "devDependencies": {
+    "@cocos/creator-types": "^3.8.8",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}

@@ -1,0 +1,23 @@
+# Cocos Creator 生成目录
+library/
+temp/
+local/
+build/
+profiles/
+native/
+
+# 新建项目残留（仅含 Cocos 生成的 library/temp/profiles）
+NewProject/
+
+# 验收截图（本地证据，不纳入版本库）
+.screenshots/
+
+# 依赖
+node_modules/
+
+# 系统和编辑器
+.DS_Store
+.vscode/
+.idea/
+*.log
+.trae/

@@ -1,6 +1,6 @@
 {
-  /* Base configuration. Do not edit this field. */
-  "extends": "./temp/tsconfig.cocos.json",
+  /* 基础配置放在版本库内的 tsconfig.base.json，避免全新 clone 依赖 Cocos 生成的 temp/。 */
+  "extends": "./tsconfig.base.json",
 
   /* Add your custom configuration here. */
   "compilerOptions": {

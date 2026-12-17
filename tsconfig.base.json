@@ -1,0 +1,15 @@
+{
+  /* 版本库内的最小 TypeScript 基础配置，供根 tsconfig 与工具链使用。
+     不依赖 Cocos Creator 打开工程后才生成的 temp/tsconfig.cocos.json，保证全新 clone 可直接跑测试。 */
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2020", "DOM"],
+    "types": ["@cocos/creator-types/engine"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "experimentalDecorators": true
+  }
+}

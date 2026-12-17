@@ -1,5 +1,5 @@
 import { Board, findGroup, findGroups, generateBoard } from './board';
-import { ComboTracker } from './combo';
+import { COMBO_WINDOW, ComboTracker, comboScoreMultiplier } from './combo';
 import { GameConfig, GameMode } from './config';
 import { FallMove, applyGravity, removeCells } from './rules';
 import { Rng } from './rng';
@@ -10,6 +10,8 @@ export type WrapSpecial = 'star' | 'big' | 'rainbow';
 /** 一次捏破在一张纸上的结算信息 */
 export interface WrapTurnInfo {
   combo: number;
+  /** 本回合使用的连击得分倍率 */
+  multiplier: number;
   special?: WrapSpecial;
   sheetCleared: boolean;
   sheetProgress: number;
@@ -21,6 +23,8 @@ export interface ArcadeTurn {
   popped: number[];
   fall: FallMove[];
   gained: number;
+  /** 本回合累计连击数，供 HUD 显示 */
+  combo?: number;
   /** 悬挂掉落（泡泡射击） */
   dropped?: number[];
   /** 发射的泡泡与落点（泡泡射击） */
@@ -165,7 +169,9 @@ export class WrapMode implements ArcadeMode {
       this.count++;
     }
     this.sheetProgress = Math.min(this.sheetTotal, this.sheetProgress + popped.length);
-    const gained = popped.length * this.cfg.scorePerBubble + (special ? SPECIAL_BONUS[special] : 0);
+    const base = popped.length * this.cfg.scorePerBubble + (special ? SPECIAL_BONUS[special] : 0);
+    const multiplier = comboScoreMultiplier(combo, this.cfg.comboBonusMax);
+    const gained = Math.round(base * multiplier);
     this.score += gained;
     const sheetCleared = this.sheetProgress >= this.sheetTotal;
     if (sheetCleared) this.over = true;
@@ -174,7 +180,15 @@ export class WrapMode implements ArcadeMode {
       popped,
       fall: [],
       gained,
-      wrap: { combo, special, sheetCleared, sheetProgress: this.sheetProgress, sheetTotal: this.sheetTotal },
+      combo,
+      wrap: {
+        combo,
+        multiplier,
+        special,
+        sheetCleared,
+        sheetProgress: this.sheetProgress,
+        sheetTotal: this.sheetTotal,
+      },
     };
   }
 
@@ -251,8 +265,11 @@ export class MergeMode implements ArcadeMode {
   over = false;
   merges = 0;
   remaining: number;
+  elapsed = 0;
+  bestCombo = 0;
   private selectedIndex: number | null = null;
   private rng: Rng;
+  private readonly comboCounter = new ComboTracker(COMBO_WINDOW);
 
   constructor(private readonly cfg: GameConfig, seed: number) {
     this.rng = new Rng(seed);
@@ -268,7 +285,7 @@ export class MergeMode implements ArcadeMode {
   }
 
   resultHint(): string {
-    return `本局合成 ${this.merges} 次`;
+    return `本局合成 ${this.merges} 次 · 最高连击 ${this.bestCombo}`;
   }
 
   status(): ArcadeStatus {
@@ -280,6 +297,7 @@ export class MergeMode implements ArcadeMode {
 
   update(dt: number): void {
     if (this.over) return;
+    this.elapsed += dt;
     this.remaining -= dt;
     if (this.remaining <= 0) this.over = true;
   }
@@ -332,9 +350,12 @@ export class MergeMode implements ArcadeMode {
     for (const at of poppedCells) this.board.cells[at] = 0;
 
     const fall = refill(this.board, this.cfg, this.rng, 3);
-    this.score += gained;
+    const combo = this.comboCounter.hit(this.elapsed);
+    this.bestCombo = Math.max(this.bestCombo, combo);
+    const gainedScore = Math.round(gained * comboScoreMultiplier(combo, this.cfg.comboBonusMax));
+    this.score += gainedScore;
     this.merges++;
-    return { popped: poppedCells, fall, gained };
+    return { popped: poppedCells, fall, gained: gainedScore, combo };
   }
 
   selection(): number[] {
@@ -349,8 +370,11 @@ export class MergeMode implements ArcadeMode {
     this.selectedIndex = null;
     this.score = 0;
     this.merges = 0;
+    this.elapsed = 0;
+    this.bestCombo = 0;
     this.remaining = this.cfg.timeLimit || 90;
     this.over = false;
+    this.comboCounter.reset();
   }
 }
 
@@ -367,9 +391,12 @@ export class ShooterMode implements ArcadeMode {
   color: number;
   shots = 0;
   cleared = 0;
+  elapsed = 0;
+  bestCombo = 0;
   /** 棋盘填满或无落点时提前结束 */
   private full = false;
   private rng: Rng;
+  private readonly comboCounter = new ComboTracker(COMBO_WINDOW);
 
   constructor(private readonly cfg: GameConfig, seed: number) {
     this.rng = new Rng(seed);
@@ -384,7 +411,7 @@ export class ShooterMode implements ArcadeMode {
   }
 
   resultHint(): string {
-    return `发射 ${this.shots} 次 · 消除 ${this.cleared} 个`;
+    return `发射 ${this.shots} 次 · 消除 ${this.cleared} 个 · 最高连击 ${this.bestCombo}`;
   }
 
   status(): ArcadeStatus {
@@ -396,6 +423,7 @@ export class ShooterMode implements ArcadeMode {
 
   update(dt: number): void {
     if (this.over) return;
+    this.elapsed += dt;
     this.remaining -= dt;
     if (this.remaining <= 0) this.over = true;
   }
@@ -421,9 +449,19 @@ export class ShooterMode implements ArcadeMode {
     const dropped = this.hanging();
     for (const at of dropped) this.board.cells[at] = 0;
 
-    const gained = (matched.length + dropped.length) * this.cfg.scorePerBubble;
+    const cleared = matched.length + dropped.length;
+    let combo = 0;
+    if (cleared > 0) {
+      combo = this.comboCounter.hit(this.elapsed);
+      this.bestCombo = Math.max(this.bestCombo, combo);
+    } else {
+      // 空枪打断射击连击，避免只靠时间窗口续连
+      this.comboCounter.reset();
+    }
+    const base = cleared * this.cfg.scorePerBubble;
+    const gained = Math.round(base * comboScoreMultiplier(combo, this.cfg.comboBonusMax));
     this.score += gained;
-    this.cleared += matched.length + dropped.length;
+    this.cleared += cleared;
     this.shots++;
     this.color = 1 + this.rng.int(SHOOTER_COLORS);
 
@@ -435,6 +473,7 @@ export class ShooterMode implements ArcadeMode {
       popped: matched,
       fall: [],
       gained,
+      combo,
       dropped,
       shot: { to: landing, color },
     };
@@ -450,7 +489,10 @@ export class ShooterMode implements ArcadeMode {
     this.full = false;
     this.shots = 0;
     this.cleared = 0;
+    this.elapsed = 0;
+    this.bestCombo = 0;
     this.remaining = this.cfg.timeLimit || 90;
+    this.comboCounter.reset();
   }
 
   /** 铺满顶部四排，并保证开局没有任何可以消除的群 */

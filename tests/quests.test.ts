@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { GameConfig, TIMED_QUESTS } from '../assets/scripts/core/config';
 import { PopEngine } from '../assets/scripts/core/engine';
-import { QuestTracker } from '../assets/scripts/core/quests';
+import { QuestTracker, grantQuestTimeBonus } from '../assets/scripts/core/quests';
 import { DEFAULT_CONFIG } from '../assets/scripts/core/config';
 
 describe('QuestTracker', () => {
@@ -57,6 +57,50 @@ describe('QuestTracker', () => {
     quests.reset();
     expect(quests.current.index).toBe(0);
     expect(quests.current.value).toBe(0);
+    expect(quests.current.age).toBe(0);
+  });
+
+  it('big 任务连续多步未达标会降档到更小的 big 目标', () => {
+    const quests = new QuestTracker(
+      [
+        { id: 'big', label: '9 个大群', target: 9, timeBonus: 8, scoreBonus: 300 },
+        { id: 'big', label: '6 个大群', target: 6, timeBonus: 6, scoreBonus: 200 },
+      ],
+      3,
+    );
+    expect(quests.record({ popped: 0, chains: 0, initialGroup: 3 })).toEqual([]);
+    expect(quests.record({ popped: 0, chains: 0, initialGroup: 3 })).toEqual([]);
+    expect(quests.current.spec.target).toBe(9);
+    expect(quests.current.age).toBe(2);
+
+    expect(quests.record({ popped: 0, chains: 0, initialGroup: 3 })).toEqual([]);
+    expect(quests.current.spec.target).toBe(6);
+    expect(quests.current.age).toBe(0);
+    expect(quests.lastDowngrade?.target).toBe(9);
+  });
+
+  it('没有更小的 big 目标时换到下一个任务', () => {
+    const quests = new QuestTracker(
+      [
+        { id: 'big', label: '6 个大群', target: 6, timeBonus: 6, scoreBonus: 200 },
+        { id: 'pop', label: '消 5', target: 5, timeBonus: 1, scoreBonus: 10 },
+      ],
+      2,
+    );
+    quests.record({ popped: 0, chains: 0, initialGroup: 2 });
+    expect(quests.current.spec.id).toBe('big');
+    quests.record({ popped: 0, chains: 0, initialGroup: 2 });
+    expect(quests.current.spec.id).toBe('pop');
+  });
+});
+
+describe('任务加时规则', () => {
+  it('剩余时间高于门槛时不加时，低于门槛时受总上限约束', () => {
+    expect(grantQuestTimeBonus(30, 5, 0, 20, 20)).toEqual({ seconds: 0, granted: 0 });
+    expect(grantQuestTimeBonus(20, 5, 0, 20, 20)).toEqual({ seconds: 0, granted: 0 });
+    expect(grantQuestTimeBonus(19, 5, 0, 20, 20)).toEqual({ seconds: 5, granted: 5 });
+    expect(grantQuestTimeBonus(8, 8, 18, 20, 20)).toEqual({ seconds: 2, granted: 20 });
+    expect(grantQuestTimeBonus(5, 5, 20, 20, 20)).toEqual({ seconds: 0, granted: 20 });
   });
 });
 
@@ -81,14 +125,14 @@ function findMove(engine: PopEngine): { row: number; col: number } | null {
 }
 
 describe('PopEngine 狂热时刻', () => {
-  it('能量满后触发暴走并进入 8 秒狂热，倒计时随 update 减少', () => {
+  it('能量满后触发暴走并进入 5 秒狂热，倒计时随 update 减少', () => {
     const engine = new PopEngine(frenzyCfg, 7);
     engine.load([1, 1, 2, 3, 4, 5, 6, 7, 8]);
     const first = engine.tap(0, 0)!;
     expect(first.overdrive).toBe(true);
-    expect(engine.frenzyLeft).toBe(8);
+    expect(engine.frenzyLeft).toBe(5);
     engine.update(2.5);
-    expect(engine.frenzyLeft).toBeCloseTo(5.5);
+    expect(engine.frenzyLeft).toBeCloseTo(2.5);
     engine.update(10);
     expect(engine.frenzyLeft).toBe(0);
   });

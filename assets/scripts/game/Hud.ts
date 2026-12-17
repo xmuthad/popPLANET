@@ -18,6 +18,27 @@ import {
   createStretched,
 } from './ui';
 
+/** 结算面板里的一项统计 */
+export interface ResultStat {
+  label: string;
+  value: string;
+}
+
+/** 结算面板的完整数据，由 GameApp 按模式组装 */
+export interface ResultView {
+  score: number;
+  best: number;
+  isNew: boolean;
+  title: string;
+  hint: string;
+  stats: ResultStat[];
+  /** 下一目标文案：差多少破纪录 / 每日下一颗星 */
+  nextGoal: string;
+  againText: string;
+  dailyStars: number;
+  daily: boolean;
+}
+
 /** 顶部的标题和分数、底部的重新开始按钮、结束面板 */
 export class Hud {
   readonly node: Node;
@@ -37,6 +58,7 @@ export class Hud {
   private modeButton: Node;
   private modeLabel: Label;
   private menu: Node | null = null;
+  private help: Node | null = null;
   private currentMode: GameMode = 'timed';
   private soundOn = true;
   private hapticOn = true;
@@ -177,15 +199,15 @@ export class Hud {
       .start();
   }
 
-  /** 显示连击数字；2 连以下不显示，避免普通点击也弹字。停留时间略短于连击窗口 */
-  showCombo(combo: number, hold = 1.5): void {
+  /** 显示连击数字与当前得分倍率；2 连以下不显示，避免普通点击也弹字。停留时间略短于连击窗口 */
+  showCombo(combo: number, multiplier = 1, hold = 1.5): void {
     if (combo < 2) return;
     const node = this.comboLabel.node;
     Tween.stopAllByTarget(node);
     Tween.stopAllByTarget(this.comboOpacity);
     node.active = true;
     node.setScale(1.3, 1.3, 1);
-    this.comboLabel.string = `连击 ×${combo}`;
+    this.comboLabel.string = `${combo} 连击 · 得分 ×${multiplier.toFixed(1)}`;
     this.comboOpacity.opacity = 255;
     tween(node).to(0.16, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
     tween(this.comboOpacity)
@@ -205,12 +227,16 @@ export class Hud {
     node.active = false;
   }
 
-  /** 刷新当前任务进度；大群任务不显示累计值，只显示目标 */
-  showQuest(progress: QuestProgress): void {
+  /** 刷新当前任务进度；big 任务显示棋盘当前最大群 N/目标 */
+  showQuest(progress: QuestProgress, maxGroup = 0): void {
     const { spec, value } = progress;
-    const count = spec.id === 'big' ? 0 : Math.min(spec.target, value);
-    const suffix = spec.id === 'big' ? '' : `  ${count}/${spec.target}`;
-    this.questLabel.string = `目标 · ${spec.label}${suffix}   +${spec.timeBonus}s`;
+    if (spec.id === 'big') {
+      const current = Math.min(maxGroup, spec.target);
+      this.questLabel.string = `目标 · ${spec.label}  最大群 ${current}/${spec.target}   +${spec.timeBonus}s`;
+    } else {
+      const count = Math.min(spec.target, value);
+      this.questLabel.string = `目标 · ${spec.label}  ${count}/${spec.target}   +${spec.timeBonus}s`;
+    }
     this.questLabel.node.active = true;
   }
 
@@ -219,7 +245,7 @@ export class Hud {
     this.questToast.node.active = false;
   }
 
-  /** 任务完成：显示加时和分数奖励，随后自动淡出 */
+  /** 任务完成：显示加时和分数奖励，随后自动淡出；未加时时只显示分数 */
   showQuestComplete(seconds: number, score: number): void {
     const node = this.questToast.node;
     Tween.stopAllByTarget(node);
@@ -228,7 +254,8 @@ export class Hud {
     node.setPosition(0, 300);
     node.setScale(1.2, 1.2, 1);
     this.questToastOpacity.opacity = 255;
-    this.questToast.string = `目标完成 +${seconds}s  +${score}`;
+    const timeText = seconds > 0 ? `+${seconds}s  ` : '';
+    this.questToast.string = `目标完成 ${timeText}+${score}`;
     tween(node).to(0.18, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
     tween(node).delay(0.8).by(0.5, { position: new Vec3(0, 56, 0) }).start();
     tween(this.questToastOpacity).delay(0.9).to(0.4, { opacity: 0 }).call(() => {
@@ -266,15 +293,18 @@ export class Hud {
     tween(node).to(0.22, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
   }
 
-  /** 首次进入的手势引导：卡片 + 脉冲圆圈，不拦截任何触摸 */
+  /** 首次进入某个模式的手势引导：卡片 + 脉冲圆圈，不拦截任何触摸 */
   showGuide(text: string): void {
     if (this.guide) return;
-    const guide = createNode('guide', this.node, 640, 320);
+    const guide = createNode('guide', this.node, 660, 380);
     guide.setPosition(0, -330);
 
-    const card = this.panel('guide-card', guide, 560, 92, false);
-    card.setPosition(0, -50);
-    const label = createLabel('guide-text', card, text, 26, INK);
+    // 多行文案（泡泡纸图例）需要更高的卡片，避免文字溢出玻璃底板
+    const lines = text.split('\n').length;
+    const cardHeight = Math.max(92, 20 + lines * 30);
+    const card = this.panel('guide-card', guide, 620, cardHeight, false);
+    card.setPosition(0, -50 - (cardHeight - 92) / 2);
+    const label = createLabel('guide-text', card, text, lines > 2 ? 21 : 26, INK);
     label.node.setPosition(0, 0);
 
     const ring = createNode('guide-ring', guide, 140, 140);
@@ -387,16 +417,7 @@ export class Hud {
       .start();
   }
 
-  showResult(
-    score: number,
-    hintText: string,
-    titleText = '时间到',
-    best = 0,
-    isNew = false,
-    againText = '再来一局',
-    dailyStars = -1,
-    daily = false,
-  ): void {
+  showResult(view: ResultView): void {
     if (this.overlay) return;
     this.hideCombo();
     this.hideGuide();
@@ -411,10 +432,11 @@ export class Hud {
     this.addDim(overlay);
 
     // 卡片背后的装饰泡泡，增加层次
-    this.addDecoBubble(overlay, 4, -175, 150, 220, 70);
-    this.addDecoBubble(overlay, 2, 185, -115, 180, 60);
+    this.addDecoBubble(overlay, 4, -185, 190, 220, 70);
+    this.addDecoBubble(overlay, 2, 195, -145, 180, 60);
 
-    const card = this.panel('card', overlay, 560, 470, false);
+    // 750×1334 下卡片高 660，上下各留出安全距离，统计行和按钮不会溢出
+    const card = this.panel('card', overlay, 600, 660, false);
     align(card, { center: true });
     card.setScale(0.88, 0.88, 1);
     const cardOpacity = card.addComponent(UIOpacity);
@@ -423,51 +445,78 @@ export class Hud {
     tween(card).to(0.28, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
 
     const badge = createRoundRect('badge', card, 190, 48, 24, ACCENT);
-    badge.setPosition(0, 178);
+    badge.setPosition(0, 292);
     const badgeLabel = createLabel('badge-label', badge, '本局得分', 22, CARD);
     badgeLabel.node.setPosition(0, 0);
     addTextShadow(badgeLabel, new Color(120, 20, 50, 55), new Vec2(0, -2), 0);
 
-    const title = createLabel('title', card, titleText, 38, INK);
-    title.node.setPosition(0, 112);
+    const title = createLabel('title', card, view.title, 38, INK);
+    title.node.setPosition(0, 238);
     addTextShadow(title, new Color(255, 255, 255, 170), new Vec2(0, -3), 0);
 
-    const result = createLabel('result', card, String(score), 92, INK);
-    result.node.setPosition(0, 28);
+    const result = createLabel('result', card, view.score.toLocaleString(), 88, INK);
+    result.node.setPosition(0, 150);
     addTextShadow(result, new Color(255, 255, 255, 190), new Vec2(0, -4), 2);
 
-    const hint = createLabel('hint', card, hintText, 25, INK_SOFT);
-    hint.node.setPosition(0, -55);
+    // 本局分数和最高分同时展示，玩家不用切页面对比
+    const bestCaption = view.daily ? '今日最佳' : '最高分';
+    const bestText = view.best > 0 ? view.best.toLocaleString() : '—';
+    const bestLabel = createLabel('best-line', card, `${bestCaption} ${bestText}`, 23, INK_SOFT);
+    bestLabel.node.setPosition(0, 74);
 
-    if (daily) {
-      // 三星进度和下一档目标，给玩家明确的再开一局理由
-      const stars = createLabel('daily-stars', card, starText(dailyStars), 34, ACCENT);
-      stars.node.setPosition(0, -98);
-      const nextGoal = DAILY_GOALS[dailyStars];
-      const goalText = nextGoal ? `下一颗星：${nextGoal.score.toLocaleString()} 分` : '三个目标全部完成！';
-      const goal = createLabel('daily-goal', card, goalText, 21, INK_SOFT);
-      goal.node.setPosition(0, -126);
-    } else if (isNew) {
+    const hint = createLabel('hint', card, view.hint, 21, INK_SOFT);
+    hint.node.setPosition(0, 40);
+
+    // 统计最多 6 项，按 3 列自动居中换行
+    const stats = view.stats.slice(0, 6);
+    for (let row = 0; row * 3 < stats.length; row++) {
+      const rowStats = stats.slice(row * 3, row * 3 + 3);
+      const startX = -((rowStats.length - 1) * 190) / 2;
+      rowStats.forEach((stat, index) => {
+        const x = startX + index * 190;
+        const y = -2 - row * 58;
+        const label = createLabel(`stat-label-${row}-${index}`, card, stat.label, 19, INK_SOFT);
+        label.node.setPosition(x, y + 12);
+        const value = createLabel(`stat-value-${row}-${index}`, card, stat.value, 27, INK);
+        value.node.setPosition(x, y - 18);
+      });
+    }
+
+    const goal = createLabel('next-goal', card, view.nextGoal, 21, INK_SOFT);
+    goal.node.setPosition(0, -114);
+
+    if (view.daily) {
+      const stars = createLabel('daily-stars', card, starText(view.dailyStars), 34, ACCENT);
+      stars.node.setPosition(0, -152);
+    } else if (view.isNew) {
       const record = createLabel('record', card, '新纪录！', 26, ACCENT);
-      record.node.setPosition(0, -100);
-    } else if (best > 0) {
-      const record = createLabel('record', card, `最高 ${best}`, 24, INK_SOFT);
-      record.node.setPosition(0, -100);
+      record.node.setPosition(0, -152);
     }
 
     const again = createButton(
       'again',
       card,
-      280,
-      84,
-      againText,
-      30,
+      268,
+      80,
+      view.againText,
+      29,
       ACCENT,
       CARD,
       this.art.panelAccent,
     );
-    again.setPosition(0, -188);
+    again.setPosition(-142, -252);
     again.on(Button.EventType.CLICK, () => this.onRestart(), this);
+
+    const switchMode = createButton('switch-mode', card, 268, 80, '换模式', 28, CARD, INK, this.art.panel);
+    switchMode.setPosition(142, -252);
+    switchMode.on(
+      Button.EventType.CLICK,
+      () => {
+        this.hideGameOver();
+        this.openMenu();
+      },
+      this,
+    );
 
     this.overlay = overlay;
     this.restartButton.active = false;
@@ -601,18 +650,82 @@ export class Hud {
       label.node.setPosition((index - 1) * 205, -232);
     });
 
+    // 底部：取消 / 玩法说明并排；首次进入必须选模式时只保留玩法说明
     if (allowClose) {
-      const close = createButton('menu-close', card, 200, 64, '取消', 26, CARD, INK, this.art.panel);
-      close.setPosition(0, -306);
+      const close = createButton('menu-close', card, 220, 64, '取消', 26, CARD, INK, this.art.panel);
+      close.setPosition(-120, -306);
       close.on(Button.EventType.CLICK, () => this.hideMenu(), this);
     }
+    const help = createButton('menu-help', card, 220, 64, '玩法说明', 26, CARD, INK, this.art.panel);
+    help.setPosition(allowClose ? 120 : 0, -306);
+    help.on(Button.EventType.CLICK, () => this.openHelp(), this);
 
     this.menu = overlay;
     this.modeButton.active = false;
     this.restartButton.active = false;
   }
 
+  /** 玩法说明：四种模式一句话规则 + 泡泡纸特殊泡泡图例 */
+  openHelp(): void {
+    if (this.help) return;
+    const overlay = createStretched('help-overlay', this.node);
+    overlay.on(Node.EventType.TOUCH_END, () => {}, this);
+    this.addDim(overlay);
+
+    const card = this.panel('help-card', overlay, 640, 800, false);
+    align(card, { center: true });
+    card.setScale(0.9, 0.9, 1);
+    const cardOpacity = card.addComponent(UIOpacity);
+    cardOpacity.opacity = 0;
+    tween(cardOpacity).to(0.18, { opacity: 255 }).start();
+    tween(card).to(0.24, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+
+    const title = createLabel('help-title', card, '玩法说明', 36, INK);
+    title.node.setPosition(0, 340);
+    addTextShadow(title, new Color(255, 255, 255, 170), new Vec2(0, -3), 0);
+
+    const modes = [
+      '限时暴走：点 2 个以上同色泡泡，连锁与暴走冲高分',
+      '无限泡泡纸：按住拖动连续捏破，捏完一张换新纸',
+      '合成升级：点两个相邻同级泡泡合成，满级爆炸',
+      '泡泡射击：点上方空位发射，三个同色连成一线消除',
+    ];
+    modes.forEach((text, index) => {
+      const label = createLabel(`help-mode-${index}`, card, text, 21, index === 0 ? INK : INK_SOFT);
+      label.node.setPosition(0, 282 - index * 40);
+    });
+
+    const legendTitle = createLabel('help-legend-title', card, '泡泡纸特殊泡泡', 24, INK);
+    legendTitle.node.setPosition(0, 92);
+
+    const legends = [
+      '★ 星星泡泡：炸掉周围 3×3',
+      '＋ 十字泡泡：炸掉上下左右四格',
+      '● 彩虹泡泡：消掉棋盘上全部同色',
+    ];
+    legends.forEach((text, index) => {
+      const label = createLabel(`help-legend-${index}`, card, text, 22, ACCENT);
+      label.node.setPosition(0, 48 - index * 40);
+    });
+
+    const tip = createLabel('help-tip', card, '任务完成后可加时；每局结束会显示下一目标', 20, INK_SOFT);
+    tip.node.setPosition(0, -92);
+
+    const close = createButton('help-close', card, 220, 68, '知道了', 26, ACCENT, CARD, this.art.panelAccent);
+    close.setPosition(0, -306);
+    close.on(Button.EventType.CLICK, () => this.hideHelp(), this);
+
+    this.help = overlay;
+  }
+
+  hideHelp(): void {
+    if (!this.help) return;
+    this.help.destroy();
+    this.help = null;
+  }
+
   hideMenu(): void {
+    this.hideHelp();
     if (!this.menu) return;
     this.menu.destroy();
     this.menu = null;

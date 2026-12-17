@@ -1,7 +1,9 @@
 import { createArcadeMode } from '../assets/scripts/core/arcade';
 import { findGroups } from '../assets/scripts/core/board';
-import { DEFAULT_CONFIG, GameConfig, ModeInfo, MODES } from '../assets/scripts/core/config';
-import { PopEngine } from '../assets/scripts/core/engine';
+import { COMBO_WINDOW, ComboTracker, comboScoreMultiplier } from '../assets/scripts/core/combo';
+import { DEFAULT_CONFIG, GameConfig, ModeInfo, MODES, TIMED_QUESTS } from '../assets/scripts/core/config';
+import { PopEngine, TurnResult } from '../assets/scripts/core/engine';
+import { QuestTracker, grantQuestTimeBonus } from '../assets/scripts/core/quests';
 import { Rng } from '../assets/scripts/core/rng';
 
 type Strategy = 'greedy' | 'random';
@@ -11,7 +13,7 @@ interface Variant {
   cfg: GameConfig;
 }
 
-interface GameRecord {
+interface TimedRecord {
   taps: number;
   score: number;
   blastScore: number;
@@ -20,8 +22,17 @@ interface GameRecord {
   chain2: number;
   chain3: number;
   popped: number;
-  active: number;
-  ending: 'time' | 'unfinished';
+  /** 真实单局时长（秒）：操作时间 + 回合动画 + 入场 */
+  seconds: number;
+  /** 玩家可操作时间（秒），狂热覆盖率以此为分母 */
+  actionSeconds: number;
+  /** 狂热实际消耗的可操作时间（秒） */
+  frenzySeconds: number;
+  /** 每次完成的 big 任务从出现到完成等待了多少步 */
+  bigWaits: number[];
+  questsDone: number;
+  timeBonus: number;
+  ending: 'time' | 'dead' | 'unfinished';
 }
 
 interface Summary {
@@ -33,17 +44,26 @@ interface Summary {
   blastShare: number;
   leftoverAvg: number;
   overdriveAvg: number;
-  overdriveGap: number;
+  secondsAvg: number;
+  frenzyShare: number;
+  bigWaitP50: number;
+  bigWaitP90: number;
+  bigWaitCount: number;
   chain2: number;
   chain3: number;
   poppedPerTap: number;
-  endings: Record<GameRecord['ending'], number>;
+  questsDone: number;
+  timeBonus: number;
+  endings: Record<TimedRecord['ending'], number>;
 }
 
 const GAMES = 300;
 const MAX_TAPS = 1000;
-/** 每次点击消耗的有效游戏时间（秒），用于把真实 120 秒换算成操作次数 */
-const SECONDS_PER_TAP = 2.5;
+/** 入场动画时长（秒），这段时间不计入倒计时 */
+const INTRO_SECONDS = 0.6;
+
+/** 玩家每步的观察与操作时间（秒），两种策略共用，避免策略本身影响操作速度 */
+const ACTION_SECONDS = 1;
 
 const timedCfg: GameConfig = { ...DEFAULT_CONFIG, timeLimit: 120 };
 
@@ -52,21 +72,61 @@ const variants: Variant[] = [
     name: '旧版基线（有限棋盘/无暴走）',
     cfg: { ...DEFAULT_CONFIG, refill: false, energyMax: 1e9 },
   },
-  { name: '限时暴走', cfg: timedCfg },
+  { name: '限时暴走（本轮数值）', cfg: timedCfg },
 ];
 
-/** 一局：按策略选群点击，直到时间到 / 采样结束 */
-function playOne(engine: PopEngine, strategy: Strategy, rng: Rng): GameRecord {
+/** 粗略估算一回合动画时长，用于真实单局时长；狂热在动画期间冻结，与游戏内一致 */
+function animationSeconds(result: TurnResult): number {
+  let seconds = 0;
+  for (const event of result.events) {
+    if (event.kind === 'pop') {
+      seconds += 0.14 + Math.min(0.18, event.cells.length * 0.01);
+    } else if (event.kind === 'fall') {
+      seconds += 0.1 + Math.min(0.16, event.moves.length * 0.005);
+    } else if (event.kind === 'overdrive') {
+      seconds += 0.55;
+    } else if (event.kind === 'reshuffle') {
+      seconds += 0.45;
+    }
+  }
+  return Math.min(2.4, seconds);
+}
+
+/** 一局：每步先推进 engine.update，再点击；任务加时和连击倍率与游戏内一致 */
+function playOne(engine: PopEngine, strategy: Strategy, rng: Rng): TimedRecord {
   const cols = engine.cfg.cols;
   const minTap = engine.cfg.minTap;
+  const cfg = engine.cfg;
+  const quests = new QuestTracker(TIMED_QUESTS, cfg.bigQuestDowngradeSteps);
+  const combo = new ComboTracker(COMBO_WINDOW);
+  const actionTime = ACTION_SECONDS;
+
   let taps = 0;
   let popped = 0;
   let chain2 = 0;
   let chain3 = 0;
   let blastScore = 0;
-  let remaining = engine.cfg.timeLimit;
+  let seconds = INTRO_SECONDS;
+  let actionSeconds = 0;
+  let frenzySeconds = 0;
+  let elapsed = 0;
+  let remaining = cfg.timeLimit;
+  let questBonus = 0;
+  let questsDone = 0;
+  const bigWaits: number[] = [];
+  let bigStart: number | null = quests.current.spec.id === 'big' ? 0 : null;
 
   while (engine.state === 'playing' && taps < MAX_TAPS && remaining > 0) {
+    // 1. 玩家观察/决策时间：狂热与暴走冷却随时间推进
+    elapsed += actionTime;
+    seconds += actionTime;
+    actionSeconds += actionTime;
+    frenzySeconds += Math.min(engine.frenzyLeft, actionTime);
+    engine.update(actionTime);
+    remaining = Math.max(0, remaining - actionTime);
+    if (remaining <= 0) break;
+
+    // 2. 选一个可点的群
     const groups = findGroups(engine.board);
     let best: number[] = [];
     if (strategy === 'greedy') {
@@ -79,22 +139,71 @@ function playOne(engine: PopEngine, strategy: Strategy, rng: Rng): GameRecord {
     }
     if (best.length < minTap) break;
 
-    const target = best[0];
-    const result = engine.tap((target / cols) | 0, target % cols);
-    if (result === null) break;
+    const specBefore = quests.current.spec;
+    if (specBefore.id === 'big' && bigStart === null) bigStart = taps;
 
+    const comboCount = combo.hit(elapsed);
+    const multiplier = comboScoreMultiplier(comboCount, cfg.comboBonusMax);
+    const target = best[0];
+    const result = engine.tap((target / cols) | 0, target % cols, multiplier);
+    if (result === null) {
+      combo.undoHit();
+      break;
+    }
     taps++;
     popped += result.popped;
     blastScore += result.blastScore;
     if (result.maxChain >= 2) chain2++;
     if (result.maxChain >= 3) chain3++;
-    remaining -= SECONDS_PER_TAP;
+
+    // 3. 回合动画：时间继续流逝，但狂热按游戏内规则冻结
+    const animation = animationSeconds(result);
+    elapsed += animation;
+    seconds += animation;
+    remaining = Math.max(0, remaining - animation);
+    combo.refresh(elapsed);
+
+    // 4. 即时任务：完成任务后按低时间门槛与总上限加时
+    const completed = quests.record({
+      popped: result.popped,
+      chains: result.chains,
+      initialGroup: result.initialGroup,
+    });
+    let completedBig = false;
+    for (const quest of completed) {
+      questsDone++;
+      const bonus = grantQuestTimeBonus(
+        remaining,
+        quest.timeBonus,
+        questBonus,
+        cfg.questBonusThreshold,
+        cfg.questBonusCap,
+      );
+      questBonus = bonus.granted;
+      remaining += bonus.seconds;
+      engine.score += quest.scoreBonus;
+      if (quest.id === 'big') {
+        completedBig = true;
+        if (bigStart !== null) bigWaits.push(taps - bigStart);
+        bigStart = null;
+      }
+    }
+
+    // 5. big 任务超时降档/换任务后重新计时
+    const specAfter = quests.current.spec;
+    if (!completedBig && specBefore !== specAfter) {
+      bigStart = specAfter.id === 'big' ? taps : null;
+    } else if (specAfter.id === 'big' && bigStart === null) {
+      bigStart = taps;
+    }
   }
 
   let leftover = 0;
   for (let i = 0; i < engine.board.cells.length; i++) {
     if (engine.board.cells[i] !== 0) leftover++;
   }
+  const ending: TimedRecord['ending'] =
+    engine.state !== 'playing' ? 'dead' : remaining <= 0 ? 'time' : 'unfinished';
 
   return {
     taps,
@@ -105,8 +214,13 @@ function playOne(engine: PopEngine, strategy: Strategy, rng: Rng): GameRecord {
     chain2,
     chain3,
     popped,
-    active: taps * SECONDS_PER_TAP,
-    ending: remaining <= 0 ? 'time' : 'unfinished',
+    seconds,
+    actionSeconds,
+    frenzySeconds,
+    bigWaits,
+    questsDone,
+    timeBonus: questBonus,
+    ending,
   };
 }
 
@@ -117,7 +231,7 @@ function percentile(sorted: number[], p: number): number {
 }
 
 function simulate(variant: Variant, strategy: Strategy): Summary {
-  const records: GameRecord[] = [];
+  const records: TimedRecord[] = [];
   const rng = new Rng(strategy === 'greedy' ? 1 : 2024);
   for (let seed = 1; seed <= GAMES; seed++) {
     const engine = new PopEngine(variant.cfg, seed * 7919);
@@ -126,12 +240,14 @@ function simulate(variant: Variant, strategy: Strategy): Summary {
 
   const taps = records.map((r) => r.taps).sort((a, b) => a - b);
   const scores = records.map((r) => r.score).sort((a, b) => a - b);
-  const sum = (pick: (r: GameRecord) => number) => records.reduce((acc, r) => acc + pick(r), 0);
+  const waits = records.flatMap((r) => r.bigWaits).sort((a, b) => a - b);
+  const sum = (pick: (r: TimedRecord) => number) => records.reduce((acc, r) => acc + pick(r), 0);
   const totalTaps = sum((r) => r.taps);
   const totalOverdrives = sum((r) => r.overdrives);
   const totalScore = sum((r) => r.score);
+  const totalAction = sum((r) => r.actionSeconds);
 
-  const endings: Summary['endings'] = { time: 0, unfinished: 0 };
+  const endings: Summary['endings'] = { time: 0, dead: 0, unfinished: 0 };
   for (const record of records) endings[record.ending]++;
 
   return {
@@ -143,10 +259,16 @@ function simulate(variant: Variant, strategy: Strategy): Summary {
     blastShare: totalScore > 0 ? (100 * sum((r) => r.blastScore)) / totalScore : 0,
     leftoverAvg: sum((r) => r.leftover) / records.length,
     overdriveAvg: totalOverdrives / records.length,
-    overdriveGap: totalOverdrives > 0 ? sum((r) => r.active) / totalOverdrives : 0,
-    chain2: sum((r) => r.chain2) / totalTaps,
-    chain3: sum((r) => r.chain3) / totalTaps,
-    poppedPerTap: sum((r) => r.popped) / totalTaps,
+    secondsAvg: sum((r) => r.seconds) / records.length,
+    frenzyShare: totalAction > 0 ? (100 * sum((r) => r.frenzySeconds)) / totalAction : 0,
+    bigWaitP50: percentile(waits, 0.5),
+    bigWaitP90: percentile(waits, 0.9),
+    bigWaitCount: waits.length,
+    chain2: sum((r) => r.chain2) / Math.max(1, totalTaps),
+    chain3: sum((r) => r.chain3) / Math.max(1, totalTaps),
+    poppedPerTap: sum((r) => r.popped) / Math.max(1, totalTaps),
+    questsDone: sum((r) => r.questsDone) / records.length,
+    timeBonus: sum((r) => r.timeBonus) / records.length,
     endings,
   };
 }
@@ -157,19 +279,20 @@ const fmt = (value: number, digits = 1): string => value.toFixed(digits);
 function printTable(strategy: Strategy): void {
   console.log(`\n### 策略：${strategy === 'greedy' ? '贪心（每次点最大群）' : '随机（模拟普通玩家）'}\n`);
   console.log(
-    '| 模式 | 步数 均值 | 中位 | 有效时长 | 得分 均值 | 得分 中位 | 暴走次数 | 暴走间隔 | ' +
-    '暴走占比 | 结束原因 | 平均剩余 | ≥2/≥3 连 | 消除/步 |',
+    '| 模式 | 步数 均值/中位 | 真实时长 | 得分 均值/中位 | 暴走次数 | 暴走得分占比 | ' +
+    '狂热覆盖 | big 等待 p50/p90 | 任务/加时 | 结束原因 | 消除/步 |',
   );
-  console.log('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+  console.log('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
 
   for (const variant of variants) {
     const s = simulate(variant, strategy);
+    const waitText = s.bigWaitCount > 0 ? `${s.bigWaitP50}/${s.bigWaitP90} 步` : '—';
     console.log(
-      `| ${variant.name} | ${fmt(s.tapsAvg)} | ${s.tapsP50} | ${fmt(s.tapsAvg * SECONDS_PER_TAP)} 秒 | ` +
-      `${fmt(s.scoreAvg, 0)} | ${s.scoreP50} | ${fmt(s.overdriveAvg, 2)} | ` +
-      `${s.overdriveAvg > 0 ? `${fmt(s.overdriveGap)} 秒` : '—'} | ` +
-      `${fmt(s.blastShare)}% | ${pct(s.endings.time, s.games)} 时间到 | ${fmt(s.leftoverAvg)} | ` +
-      `${fmt(s.chain2 * 100)}% / ${fmt(s.chain3 * 100)}% | ${fmt(s.poppedPerTap)} |`,
+      `| ${variant.name} | ${fmt(s.tapsAvg)} / ${s.tapsP50} | ${fmt(s.secondsAvg)} 秒 | ` +
+      `${fmt(s.scoreAvg, 0)} / ${s.scoreP50} | ${fmt(s.overdriveAvg, 2)} | ` +
+      `${fmt(s.blastShare)}% | ${fmt(s.frenzyShare)}% | ${waitText} | ` +
+      `${fmt(s.questsDone)} / +${fmt(s.timeBonus)}s | ` +
+      `${pct(s.endings.time, s.games)} 时间到 | ${fmt(s.poppedPerTap)} |`,
     );
   }
 }
@@ -180,8 +303,17 @@ console.log(
 );
 const popInfo = MODES.find((mode) => mode.kind === 'pop')!;
 console.log(
-  `消除模式：${popInfo.name}=${popInfo.timeLimit}s（真实倒计时，每步按 ${SECONDS_PER_TAP}s 估算）；` +
-  `暴走能量上限 ${DEFAULT_CONFIG.energyMax}`,
+  `消除模式：${popInfo.name}=${popInfo.timeLimit}s；能量上限 ${timedCfg.energyMax}，` +
+  `单回合能量上限 ${timedCfg.energyGainCap}，暴走冷却 ${timedCfg.overdriveCooldown}s，` +
+  `狂热 ${timedCfg.frenzyDuration}s`,
+);
+console.log(
+  `任务加时：剩余 <${timedCfg.questBonusThreshold}s 才加时，单局最多 +${timedCfg.questBonusCap}s；` +
+  `big 任务 ${timedCfg.bigQuestDowngradeSteps} 步未达标自动降档`,
+);
+console.log(
+  `真实时长 = 入场 ${INTRO_SECONDS}s + 操作时间（${ACTION_SECONDS}s/步）+ 回合动画；` +
+  `狂热覆盖分母为可操作时间`,
 );
 
 printTable('greedy');
@@ -198,6 +330,11 @@ function playArcade(info: ModeInfo, seed: number): { taps: number; score: number
   let seconds = 0;
 
   while (!mode.over && taps < maxTaps) {
+    // 每步先推进模式自己的计时，再操作，和游戏循环保持一致
+    mode.update(step);
+    seconds += step;
+    if (mode.over) break;
+
     if (info.id === 'wrap') {
       const active: number[] = [];
       for (let i = 0; i < mode.board.cells.length; i++) {
@@ -217,8 +354,6 @@ function playArcade(info: ModeInfo, seed: number): { taps: number; score: number
     }
 
     taps++;
-    seconds += step;
-    mode.update(step);
   }
 
   const ending = mode.over ? mode.resultTitle : '采样结束';

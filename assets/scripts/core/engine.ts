@@ -50,6 +50,12 @@ export class PopEngine {
   overdriveCount = 0;
   /** 狂热时刻剩余秒数；大于 0 时得分和能量获取翻倍 */
   frenzyLeft = 0;
+  /** 暴走冷却剩余秒数；大于 0 时能量获取减半 */
+  cooldownLeft = 0;
+  /** 本局累计消除的泡泡（含连锁与暴走） */
+  totalPopped = 0;
+  /** 本局达到过的最大连锁数 */
+  bestChain = 0;
   private rng: Rng;
 
   constructor(cfg: GameConfig = DEFAULT_CONFIG, seed: number = Date.now() >>> 0) {
@@ -122,20 +128,25 @@ export class PopEngine {
       }
     }
 
-    // 狂热时刻能量获取翻倍，让下一次暴走更快到来
-    const energyMultiplier = this.frenzyLeft > 0 ? 2 : 1;
-    this.energy = Math.min(
-      this.cfg.energyMax,
-      this.energy +
-        (popped * this.cfg.energyPerBubble +
-          Math.max(0, chain - 1) * this.cfg.energyPerChain +
-          Math.max(0, initialCount - 2) * this.cfg.energyGroupBonus) *
-          energyMultiplier,
-    );
+    // 本局统计：消除数与最大连锁，供结算面板展示
+    this.totalPopped += popped;
+    this.bestChain = Math.max(this.bestChain, chain);
+
+    // 狂热时刻能量获取翻倍；暴走冷却期间减半，避免连续暴走刷分
+    const energyMultiplier =
+      (this.frenzyLeft > 0 ? 2 : 1) * (this.cooldownLeft > 0 ? this.cfg.cooldownEnergyFactor : 1);
+    const rawEnergy =
+      popped * this.cfg.energyPerBubble +
+      Math.max(0, chain - 1) * this.cfg.energyPerChain +
+      Math.max(0, initialCount - 2) * this.cfg.energyGroupBonus;
+    // 单回合能量获取上限：一次超大群或长连锁也不能直接充满
+    const gainedEnergy = Math.min(this.cfg.energyGainCap, Math.round(rawEnergy * energyMultiplier));
+    this.energy = Math.min(this.cfg.energyMax, this.energy + gainedEnergy);
 
     let blastScore = 0;
     let overdrive = false;
-    if (this.energy >= this.cfg.energyMax) {
+    // 冷却期间即使能量已满也等到冷却结束再触发，保证两次暴走之间至少隔一段可操作时间
+    if (this.energy >= this.cfg.energyMax && this.cooldownLeft <= 0) {
       overdrive = true;
       const cells: number[] = [];
       for (let i = 0; i < this.board.cells.length; i++) {
@@ -143,6 +154,7 @@ export class PopEngine {
       }
       blastScore = cells.length * this.cfg.scorePerBubble;
       gained += blastScore;
+      this.totalPopped += cells.length;
 
       removeCells(this.board, cells);
       const blast: OverdriveEvent = { kind: 'overdrive', cells, score: blastScore };
@@ -153,6 +165,7 @@ export class PopEngine {
 
       this.energy = 0;
       this.overdriveCount++;
+      this.cooldownLeft = this.cfg.overdriveCooldown;
       this.frenzyLeft = this.cfg.frenzyDuration;
     }
 
@@ -215,6 +228,9 @@ export class PopEngine {
     this.energy = 0;
     this.overdriveCount = 0;
     this.frenzyLeft = 0;
+    this.cooldownLeft = 0;
+    this.totalPopped = 0;
+    this.bestChain = 0;
   }
 
   /** 直接载入一个局面（测试和调试用） */
@@ -227,10 +243,14 @@ export class PopEngine {
     this.energy = 0;
     this.overdriveCount = 0;
     this.frenzyLeft = 0;
+    this.cooldownLeft = 0;
+    this.totalPopped = 0;
+    this.bestChain = 0;
   }
 
-  /** 每帧推进狂热倒计时；只由渲染层在未暂停时调用 */
+  /** 每帧推进狂热倒计时与暴走冷却；只由渲染层在未暂停时调用 */
   update(dt: number): void {
     if (this.frenzyLeft > 0) this.frenzyLeft = Math.max(0, this.frenzyLeft - dt);
+    if (this.cooldownLeft > 0) this.cooldownLeft = Math.max(0, this.cooldownLeft - dt);
   }
 }

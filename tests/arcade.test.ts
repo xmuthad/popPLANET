@@ -96,6 +96,18 @@ describe('WrapMode 无限泡泡纸', () => {
     mode.update(1);
     expect(mode.tap(2)!.wrap?.combo).toBe(1);
   });
+
+  it('连击得分乘 comboScoreMultiplier', () => {
+    const mode = new WrapMode(small, 1);
+    mode.board.cells.fill(1);
+    expect(mode.tap(0)!.gained).toBe(10);
+    mode.update(0.1);
+    const turn = mode.tap(1)!;
+    expect(turn.wrap?.combo).toBe(2);
+    expect(turn.wrap?.multiplier).toBeCloseTo(1.1);
+    expect(turn.gained).toBe(11);
+    expect(mode.score).toBe(21);
+  });
 });
 
 describe('MergeMode 合成升级', () => {
@@ -127,6 +139,22 @@ describe('MergeMode 合成升级', () => {
     expect(mode.tap(1)).toBeNull();
     expect(mode.selection!()).toEqual([1]);
     expect(mode.merges).toBe(0);
+  });
+
+  it('连续合成按连击倍率加分', () => {
+    const mode = new MergeMode(small, 1);
+    mode.board.cells.set([1, 1, 4, 2, 2, 5, 3, 3, 6]);
+    mode.tap(0);
+    const first = mode.tap(1)!;
+    expect(first.combo).toBe(1);
+    expect(first.gained).toBe(40);
+
+    mode.tap(3);
+    const second = mode.tap(4)!;
+    expect(second.combo).toBe(2);
+    expect(second.gained).toBe(66);
+    expect(mode.score).toBe(106);
+    expect(mode.bestCombo).toBe(2);
   });
 });
 
@@ -184,6 +212,27 @@ describe('ShooterMode 泡泡射击', () => {
     const turn = mode.tap(2)!;
     expect(turn.popped.sort()).toEqual([0, 1, 2]);
     expect(mode.score).toBe(30);
+  });
+
+  it('连续消除按连击倍率加分', () => {
+    const mode = new ShooterMode(cfg, 1);
+    mode.board.cells.fill(0);
+    mode.board.cells[0] = 1;
+    mode.board.cells[1] = 1;
+    mode.color = 1;
+    const first = mode.tap(2)!;
+    expect(first.combo).toBe(1);
+    expect(first.gained).toBe(30);
+
+    mode.board.cells[0] = 3;
+    mode.board.cells[1] = 3;
+    mode.color = 3;
+    const second = mode.tap(2)!;
+    expect(second.popped.sort()).toEqual([0, 1, 2]);
+    expect(second.combo).toBe(2);
+    expect(second.gained).toBe(33);
+    expect(mode.score).toBe(63);
+    expect(mode.bestCombo).toBe(2);
   });
 
   it('消除后不连顶部的泡泡悬挂掉落', () => {

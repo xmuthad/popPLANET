@@ -74,6 +74,18 @@ export interface GameConfig {
   frenzyDuration: number;
   /** 连击对得分的最大加成倍率，1 表示不加成 */
   comboBonusMax: number;
+  /** 单回合最多获得的能量，避免一次大群直接充满 */
+  energyGainCap: number;
+  /** 暴走后的冷却秒数，期间能量获取减半 */
+  overdriveCooldown: number;
+  /** 冷却期间能量获取倍率，0 表示完全停止充能 */
+  cooldownEnergyFactor: number;
+  /** 任务加时的剩余时间门槛（秒）：只剩这么多秒时才加时 */
+  questBonusThreshold: number;
+  /** 单局任务加时总上限（秒） */
+  questBonusCap: number;
+  /** big 任务连续多少步未达标后自动降档或换任务 */
+  bigQuestDowngradeSteps: number;
 }
 
 /** 限时模式的即时任务：完成后加时并奖励分数，任务按顺序循环 */
@@ -112,11 +124,17 @@ export const DEFAULT_CONFIG: GameConfig = {
   chainMultiplierCap: 3,
   superChain: 4,
   timeLimit: 120,
-  energyMax: 180,
-  energyPerBubble: 1,
+  energyMax: 280,
+  energyPerBubble: 2,
   energyPerChain: 2,
   energyGroupBonus: 8,
   maxChain: 12,
-  frenzyDuration: 8,
+  frenzyDuration: 5,
   comboBonusMax: 2,
+  energyGainCap: 35,
+  overdriveCooldown: 6,
+  cooldownEnergyFactor: 0.5,
+  questBonusThreshold: 20,
+  questBonusCap: 20,
+  bigQuestDowngradeSteps: 10,
 };

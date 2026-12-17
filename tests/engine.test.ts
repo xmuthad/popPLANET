@@ -197,6 +197,8 @@ describe('PopEngine 能量与暴走', () => {
   it('暴走后能量清零并可以再次充能', () => {
     const engine = makeEngine([1, 1, 2, 3, 4, 5, 6, 7, 8], blastCfg);
     engine.tap(0, 0);
+    // 冷却结束后才能再次暴走；冷却期间能量获取减半
+    engine.update(engine.cfg.overdriveCooldown);
     let best: number[] = [];
     for (let i = 0; i < engine.board.cells.length; i++) {
       const group = engine.groupAt((i / 3) | 0, i % 3);
@@ -205,6 +207,44 @@ describe('PopEngine 能量与暴走', () => {
     engine.tap((best[0] / 3) | 0, best[0] % 3);
     expect(engine.overdriveCount).toBe(2);
     expect(engine.energy).toBe(0);
+  });
+
+  it('暴走冷却期间能量获取减半且不会立刻再次暴走', () => {
+    const engine = makeEngine([1, 1, 2, 3, 4, 5, 6, 7, 8], blastCfg);
+    engine.tap(0, 0);
+    expect(engine.cooldownLeft).toBe(blastCfg.overdriveCooldown);
+
+    let best: number[] = [];
+    for (let i = 0; i < engine.board.cells.length; i++) {
+      const group = engine.groupAt((i / 3) | 0, i % 3);
+      if (group.length > best.length) best = group;
+    }
+    const second = engine.tap((best[0] / 3) | 0, best[0] % 3)!;
+    expect(second.overdrive).toBe(false);
+    expect(engine.overdriveCount).toBe(1);
+    expect(second.energy).toBeLessThanOrEqual(blastCfg.energyMax);
+  });
+
+  it('单回合能量获取受上限约束', () => {
+    const cfg: GameConfig = {
+      ...small,
+      energyMax: 1000,
+      energyPerBubble: 100,
+      energyGroupBonus: 0,
+      energyPerChain: 0,
+      energyGainCap: 30,
+    };
+    const engine = makeEngine([3, 4, 5, 1, 2, 2, 6, 7, 8], cfg);
+    const result = engine.tap(1, 1)!;
+    expect(result.energy).toBe(30);
+    expect(engine.energy).toBe(30);
+  });
+
+  it('统计本局累计消除数和最大连锁', () => {
+    const engine = makeEngine([2, 1, 3, 3, 5, 2, 1, 5, 1]);
+    const result = engine.tap(1, 1)!;
+    expect(engine.totalPopped).toBe(result.popped);
+    expect(engine.bestChain).toBe(2);
   });
 });
 

@@ -14,12 +14,13 @@ import {
   view,
 } from 'cc';
 import { ArcadeMode, ArcadeTurn, createArcadeMode } from '../core/arcade';
-import type { WrapSpecial } from '../core/arcade';
+import type { MergeMode, ShooterMode, WrapMode, WrapSpecial } from '../core/arcade';
 import { ComboTracker, comboPitchLevel, comboScoreMultiplier, TIMED_COMBO_WINDOW } from '../core/combo';
 import { DEFAULT_CONFIG, GameMode, isPopMode, modeInfo } from '../core/config';
 import { PopEngine } from '../core/engine';
-import { QuestTracker } from '../core/quests';
+import { QuestTracker, grantQuestTimeBonus } from '../core/quests';
 import {
+  DAILY_GOALS,
   DailyState,
   dailyChallenge,
   dailyStars,
@@ -34,6 +35,7 @@ import { BoardView } from './BoardView';
 import { FxLayer } from './FxLayer';
 import { Haptics } from './Haptics';
 import { Hud } from './Hud';
+import type { ResultStat, ResultView } from './Hud';
 import { Sfx } from './Sfx';
 import { TurnAnimator } from './TurnAnimator';
 import { ACCENT, INK_SOFT, createGlassPanel, createSprite, createStretched } from './ui';
@@ -49,7 +51,9 @@ const BOTTOM_BAR = 160;
 
 const KEY_SOUND = 'pop.sound';
 const KEY_HAPTIC = 'pop.haptic';
-const KEY_GUIDE = 'pop.guide.seen';
+/** 每个模式各自记录首次引导是否看过，避免只看过一个模式就错过其他玩法 */
+const KEY_GUIDE_PREFIX = 'pop.guide.';
+const GUIDE_MODES: readonly GameMode[] = ['timed', 'wrap', 'merge', 'shooter'];
 const KEY_BEST_PREFIX = 'pop.best.';
 const KEY_DAILY = 'pop.daily.v1';
 const NO_SPECIALS: ReadonlyMap<number, WrapSpecial> = new Map();
@@ -134,14 +138,7 @@ export class GameApp extends Component {
   /** 动画期间缓存的一次点击，播完立刻补上，避免连点被吞 */
   private queuedTap = -1;
   /** 菜单打开期间产生的结算，等菜单关闭后再展示 */
-  private pendingResult: {
-    score: number;
-    hint: string;
-    title: string;
-    isNew: boolean;
-    againText: string;
-    dailyStars: number;
-  } | null = null;
+  private pendingResult: ResultView | null = null;
   /** 即时反馈玩法的震动节流时间戳 */
   private lastInstantHaptic = 0;
   /** 当前玩法模式 */
@@ -156,18 +153,20 @@ export class GameApp extends Component {
   private session = 0;
   private soundOn = true;
   private hapticOn = true;
-  /** 连续有效消除的连击计数 */
-  private readonly combo = new ComboTracker();
   /** 限时模式专用：动画结束后才开始计连击窗口 */
   private readonly timedCombo = new ComboTracker(TIMED_COMBO_WINDOW);
   private quests = new QuestTracker();
+  /** 本局已经通过任务累计加时的秒数，用于总上限 */
+  private questBonusGranted = 0;
   /** 是否正在玩今日挑战；它复用限时模式，但使用当天固定种子 */
   private daily = false;
   private dailyState: DailyState = readDailyState();
   /** 切到后台时暂停计时，避免回来直接少一大截时间 */
   private hidden = false;
-  /** 首次进入的手势引导是否已经看过 */
-  private guideSeen = readFlag(KEY_GUIDE);
+  /** 各模式首次进入的手势引导是否已经看过 */
+  private readonly guideSeen = new Set<GameMode>(
+    GUIDE_MODES.filter((mode) => readFlag(KEY_GUIDE_PREFIX + mode)),
+  );
   /** 首次搭建界面时先不弹引导，等玩家从选择页进入游戏再弹 */
   private initializing = true;
 
@@ -313,9 +312,9 @@ export class GameApp extends Component {
     this.finished = false;
     this.mode = mode;
     this.daily = mode === 'timed' && daily;
-    this.combo.reset();
     this.timedCombo.reset();
     this.quests.reset();
+    this.questBonusGranted = 0;
     const info = modeInfo(mode);
     this.hud.hideMenu();
     this.hud.hideGameOver();
@@ -327,7 +326,7 @@ export class GameApp extends Component {
       this.engine = this.createEngine(mode, this.daily);
       this.hud.setEnergyVisible(true);
       this.hud.setEnergy(0, this.engine.cfg.energyMax);
-      this.hud.showQuest(this.quests.current);
+      this.hud.showQuest(this.quests.current, 0);
     } else {
       this.engine = null;
       this.arcade = createArcadeMode(
@@ -441,7 +440,7 @@ export class GameApp extends Component {
     // 动画期间先不结束：这一回合的任务可能奖励加时，等结算后再判断
     if (this.remaining <= 0 && !this.busy) {
       engine.endRun('time');
-      this.showRunResult(engine.score, `暴走 ${engine.overdriveCount} 次`, '时间到');
+      this.showRunResult(engine.score, `本局消除 ${engine.totalPopped} 个`, '时间到');
     }
   }
 
@@ -477,8 +476,10 @@ export class GameApp extends Component {
       board.highlight([]);
       this.dismissGuide();
       const didPop = turn.popped.length > 0 || (turn.dropped?.length ?? 0) > 0;
-      const combo = turn.wrap?.combo ?? (didPop ? this.combo.hit(this.now()) : this.combo.current);
-      if (didPop) hud.showCombo(combo);
+      const combo = turn.combo ?? 1;
+      if (didPop) {
+        hud.showCombo(combo, comboScoreMultiplier(combo, DEFAULT_CONFIG.comboBonusMax));
+      }
       await this.playArcadeTurn(turn, combo);
       return;
     }
@@ -505,7 +506,7 @@ export class GameApp extends Component {
       return;
     }
 
-    hud.showCombo(combo, TIMED_COMBO_WINDOW - 0.7);
+    hud.showCombo(combo, multiplier, TIMED_COMBO_WINDOW - 0.7);
     this.sfx?.play('tap', 0.5);
     this.sfx?.playCombo(comboPitchLevel(combo), 0.35);
     this.busy = true;
@@ -515,20 +516,28 @@ export class GameApp extends Component {
     this.timedCombo.refresh(this.now());
     hud.setEnergy(engine.energy, engine.cfg.energyMax);
 
-    // 即时任务：只统计限时模式，完成后立刻加时并更新下一个目标
+    // 即时任务：只统计限时模式，完成后按低时间门槛和总上限加时并更新下一个目标
     const completed = this.quests.record({
       popped: result.popped,
       chains: result.chains,
       initialGroup: result.initialGroup,
     });
     for (const quest of completed) {
-      this.remaining += quest.timeBonus;
+      const bonus = grantQuestTimeBonus(
+        this.remaining,
+        quest.timeBonus,
+        this.questBonusGranted,
+        engine.cfg.questBonusThreshold,
+        engine.cfg.questBonusCap,
+      );
+      this.remaining += bonus.seconds;
+      this.questBonusGranted = bonus.granted;
       engine.score += quest.scoreBonus;
-      hud.showQuestComplete(quest.timeBonus, quest.scoreBonus);
+      hud.showQuestComplete(bonus.seconds, quest.scoreBonus);
       this.sfx?.play('chain', 0.9);
       this.haptics.vibrate('medium');
     }
-    hud.showQuest(this.quests.current);
+    hud.showQuest(this.quests.current, this.maxGroupSize());
     hud.setScore(engine.score);
     if (result.overdrive) hud.showFrenzyStart(engine.cfg.frenzyDuration);
     this.refreshStatus();
@@ -539,7 +548,7 @@ export class GameApp extends Component {
       this.queuedTap = -1;
       this.showRunResult(
         engine.score,
-        `暴走 ${engine.overdriveCount} 次`,
+        `本局消除 ${engine.totalPopped} 个`,
         engine.endReason === 'dead' ? '无棋可走' : '时间到',
       );
       return;
@@ -714,23 +723,23 @@ export class GameApp extends Component {
     return Date.now() / 1000;
   }
 
-  /** 第一次成功消除后收起引导，之后不再弹出 */
+  /** 第一次成功消除后收起当前模式的引导，之后该模式不再弹出 */
   private dismissGuide(): void {
-    if (this.guideSeen) return;
-    this.guideSeen = true;
-    saveFlag(KEY_GUIDE);
+    if (this.guideSeen.has(this.mode)) return;
+    this.guideSeen.add(this.mode);
+    saveFlag(KEY_GUIDE_PREFIX + this.mode);
     this.hud?.hideGuide();
   }
 
   private maybeShowGuide(): void {
-    if (this.guideSeen || !this.hud || this.hud.menuOpen || this.hud.resultOpen) return;
+    if (this.guideSeen.has(this.mode) || !this.hud || this.hud.menuOpen || this.hud.resultOpen) return;
     this.hud.showGuide(this.guideText(this.mode));
   }
 
   private guideText(mode: GameMode): string {
     switch (mode) {
       case 'wrap':
-        return '按住拖动，连续捏破';
+        return '按住拖动，连续捏破\n★ 星星：炸掉周围 3×3\n＋ 十字：炸掉上下左右\n● 彩虹：消掉全部同色';
       case 'merge':
         return '点两个相邻同级泡泡合成';
       case 'shooter':
@@ -740,6 +749,22 @@ export class GameApp extends Component {
     }
   }
 
+  /** 当前棋盘上最大的同色群，供 big 任务 HUD 显示 N/目标 */
+  private maxGroupSize(): number {
+    const engine = this.engine;
+    if (!engine) return 0;
+    const { rows, cols } = engine.cfg;
+    let best = 0;
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        if (engine.board.cells[row * cols + col] === 0) continue;
+        const size = engine.groupAt(row, col).length;
+        if (size > best) best = size;
+      }
+    }
+    return best;
+  }
+
   private finishArcade(): void {
     const { arcade, hud } = this;
     // 动画播放中先不结算，等这一回合播完再弹
@@ -747,7 +772,7 @@ export class GameApp extends Component {
     this.showRunResult(arcade.score, arcade.resultHint(), arcade.resultTitle);
   }
 
-  /** 结算：更新并保存最高分，结算面板显示新纪录或历史最高 */
+  /** 结算：更新并保存最高分，结算面板同时展示本局分数和最高分 */
   private showRunResult(score: number, hint: string, title: string): void {
     const { hud } = this;
     if (!hud || this.finished || this.pendingResult) return;
@@ -778,18 +803,89 @@ export class GameApp extends Component {
       this.best = score;
       saveBest(this.mode, score);
     }
-    const againText = this.mode === 'wrap' ? '再来一张' : '再来一局';
-    const resultTitle = this.daily ? '今日挑战完成' : title;
 
+    const view = this.buildResultView(score, hint, title, isNew, stars);
     // 选择页打开时不叠结算，等玩家关掉菜单后再展示
     if (hud.menuOpen) {
-      this.pendingResult = { score, hint, title: resultTitle, isNew, againText, dailyStars: stars };
+      this.pendingResult = view;
       return;
     }
     this.finished = true;
     this.sfx?.play('gameover', 0.9);
     hud.setBest(this.best);
-    hud.showResult(score, hint, resultTitle, this.best, isNew, againText, stars, this.daily);
+    hud.showResult(view);
+  }
+
+  /** 按当前模式组装结算面板：分数、统计和下一目标 */
+  private buildResultView(
+    score: number,
+    hint: string,
+    title: string,
+    isNew: boolean,
+    stars: number,
+  ): ResultView {
+    let nextGoal: string;
+    if (this.daily) {
+      const next = DAILY_GOALS[stars];
+      const gap = this.best > score ? `刷新今日最佳还差 ${(this.best - score).toLocaleString()} 分 · ` : '';
+      nextGoal = next ? `${gap}下一颗星 ${next.score.toLocaleString()} 分` : `${gap}今日三星达成！`;
+    } else if (isNew) {
+      nextGoal = '刷新纪录！下一局继续挑战';
+    } else {
+      const gap = Math.max(0, this.best - score);
+      nextGoal = gap > 0 ? `距最高分还差 ${gap.toLocaleString()} 分` : '下一局目标：打破自己的纪录';
+    }
+
+    return {
+      score,
+      best: this.best,
+      isNew,
+      title: this.daily ? '今日挑战完成' : title,
+      hint,
+      stats: this.currentStats(),
+      nextGoal,
+      againText: '再来一局',
+      dailyStars: stars,
+      daily: this.daily,
+    };
+  }
+
+  /** 结算统计：限时模式展示消除/连锁/暴走/操作，解压模式展示本模式关键数据 */
+  private currentStats(): ResultStat[] {
+    const engine = this.engine;
+    if (engine) {
+      return [
+        { label: '消除', value: `${engine.totalPopped}` },
+        { label: '最大连锁', value: `${engine.bestChain}` },
+        { label: '暴走', value: `${engine.overdriveCount} 次` },
+        { label: '操作', value: `${engine.moves} 步` },
+      ];
+    }
+    const arcade = this.arcade;
+    if (!arcade) return [];
+    if (arcade.id === 'wrap') {
+      const wrap = arcade as WrapMode;
+      return [
+        { label: '本张用时', value: `${wrap.elapsed.toFixed(1)}s` },
+        { label: '最高连击', value: `${wrap.bestCombo}` },
+        { label: '操作', value: `${wrap.count} 次` },
+      ];
+    }
+    if (arcade.id === 'merge') {
+      const merge = arcade as MergeMode;
+      return [
+        { label: '合成', value: `${merge.merges} 次` },
+        { label: '最高连击', value: `${merge.bestCombo}` },
+        { label: '用时', value: `${merge.elapsed.toFixed(0)}s` },
+      ];
+    }
+    const shooter = arcade as ShooterMode;
+    return [
+      { label: '发射', value: `${shooter.shots} 次` },
+      { label: '消除', value: `${shooter.cleared} 个` },
+      { label: '最高连击', value: `${shooter.bestCombo}` },
+      { label: '用时', value: `${shooter.elapsed.toFixed(0)}s` },
+    ];
   }
 
   /** 菜单上的每日挑战摘要：日期、今日星级和连续参与天数 */
@@ -815,16 +911,7 @@ export class GameApp extends Component {
     this.finished = true;
     this.sfx?.play('gameover', 0.9);
     hud.setBest(this.best);
-    hud.showResult(
-      pending.score,
-      pending.hint,
-      pending.title,
-      this.best,
-      pending.isNew,
-      pending.againText,
-      pending.dailyStars,
-      this.daily,
-    );
+    hud.showResult(pending);
   }
 
   /** 背景里的漂浮泡泡，给画面增加一点纵深和呼吸感 */

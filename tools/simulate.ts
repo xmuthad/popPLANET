@@ -468,22 +468,20 @@ function printDaily(): void {
 
 printDaily();
 
-/** 每日三星线校准：同时看随机与贪心分布，保证三星率落在 10%–20% */
+/** 每日三星线校准：三星线取贪心 p70–p75，目标是贪心 25%–35%、随机 5%–10% */
 function printStarCalibration(): void {
-  const lines = [30000, 32000, 34000, 36000, 40000, 45000, 50000];
   const games = 80;
   console.log(`\n### 每日三星线校准（每词条随机 / 贪心各 ${games} 局）\n`);
   console.log(
-    `| 固定词条 | 随机 p50 / p75 / p90 | 贪心 p50 / p75 / p90 | 三星线 | 随机三星率 | 贪心三星率 | ` +
-    `${lines.map((line) => `${line / 1000}k`).join(' | ')} |`,
+    '| 固定词条 | 贪心 p50 | 贪心 p70 | 贪心 p75 | 随机 p50 | 随机 p90 | 随机 p95 | 随机 5% 线贪心率 | 当前三星线 | 贪心三星率 | 随机三星率 |',
   );
-  console.log(`| --- | --- | --- | --- | --- | --- | ${lines.map(() => '---').join(' | ')} |`);
+  console.log('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
   const rng = new Rng(11);
   const greedyRng = new Rng(12);
   const pools: Array<Modifier | null> = [null, ...MODIFIERS];
-  const rates: number[][] = lines.map(() => []);
   const randomRates: number[] = [];
   const greedyRates: number[] = [];
+  const greedyAtFive: number[] = [];
   for (const mod of pools) {
     const cfg = applyModifier(timedCfg, mod);
     const randomScores: number[] = [];
@@ -501,30 +499,28 @@ function printStarCalibration(): void {
     const greedyRate = (100 * greedyScores.filter((score) => score >= goal).length) / games;
     randomRates.push(randomRate);
     greedyRates.push(greedyRate);
-    const row = lines.map((line) => {
-      const rate = (100 * randomScores.filter((score) => score >= line).length) / games;
-      rates[lines.indexOf(line)].push(rate);
-      return `${fmt(rate, 0)}%`;
-    });
+    // 随机 5% 线（p95）对应的贪心三星率，用来判断两个验收区间是否有交集
+    const randomFiveLine = percentile(randomScores, 0.95);
+    const greedyAtRandomFive =
+      (100 * greedyScores.filter((score) => score >= randomFiveLine).length) / games;
+    greedyAtFive.push(greedyAtRandomFive);
     console.log(
-      `| ${mod ? mod.name : '无词条'} | ${percentile(randomScores, 0.5)} / ` +
-      `${percentile(randomScores, 0.75)} / ${percentile(randomScores, 0.9)} | ` +
-      `${percentile(greedyScores, 0.5)} / ${percentile(greedyScores, 0.75)} / ` +
-      `${percentile(greedyScores, 0.9)} | ${goal.toLocaleString()} | ` +
-      `${fmt(randomRate, 0)}% | ${fmt(greedyRate, 0)}% | ${row.join(' | ')} |`,
+      `| ${mod ? mod.name : '无词条'} | ${percentile(greedyScores, 0.5)} | ` +
+      `${percentile(greedyScores, 0.7)} | ${percentile(greedyScores, 0.75)} | ` +
+      `${percentile(randomScores, 0.5)} | ${percentile(randomScores, 0.9)} | ` +
+      `${randomFiveLine} | ${fmt(greedyAtRandomFive, 0)}% | ${goal.toLocaleString()} | ` +
+      `${fmt(greedyRate, 0)}% | ${fmt(randomRate, 0)}% |`,
     );
   }
   console.log(
-    `\n各分数线（随机策略）的三星率范围：` +
-    lines.map((line, index) => {
-      const list = rates[index];
-      return `${line / 1000}k ${fmt(Math.min(...list), 0)}%–${fmt(Math.max(...list), 0)}%`;
-    }).join('，'),
+    `\n按词条校准后的三星率：贪心 ${fmt(Math.min(...greedyRates), 0)}%–${fmt(Math.max(...greedyRates), 0)}%，` +
+    `随机 ${fmt(Math.min(...randomRates), 0)}%–${fmt(Math.max(...randomRates), 0)}%` +
+    `（验收目标：贪心 25%–35%，随机 5%–10%）`,
   );
   console.log(
-    `\n按词条校准后的三星率：随机 ${fmt(Math.min(...randomRates), 0)}%–${fmt(Math.max(...randomRates), 0)}%，` +
-    `贪心 ${fmt(Math.min(...greedyRates), 0)}%–${fmt(Math.max(...greedyRates), 0)}%` +
-    `（验收目标：随机 10%–20%）`,
+    `若把线压到随机 5%（p95），贪心三星率会升到 ` +
+    `${fmt(Math.min(...greedyAtFive), 0)}%–${fmt(Math.max(...greedyAtFive), 0)}%` +
+    `，与贪心 25%–35% 只在随机 5% 线仍低于贪心 p50 的词条上才可能同时满足。`,
   );
 }
 

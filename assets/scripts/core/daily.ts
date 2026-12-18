@@ -5,23 +5,23 @@ export interface DailyGoal {
 }
 
 /**
- * 三星线按当天固定词条校准：以随机策略 p85 附近为目标，使三星率落在 10%–20%。
- * 词条分数越高，三星线相应上移；同一天所有玩家使用同一条线。
+ * 三星线按当天固定词条校准：取贪心打法 p70 附近，让熟练玩家约三成能拿三星；
+ * 同一天所有玩家使用同一条线，随机打法只在分数分布靠上时才能达标。
  */
 export const DAILY_THREE_STAR: Readonly<Record<string, number>> = {
-  default: 34000,
-  energy: 33200,
-  bigGroup: 36000,
-  chain: 33800,
-  rainbow: 34000,
-  time: 36700,
-  sixColors: 36500,
-  steady: 38000,
-  combo: 34200,
-  starter: 35000,
-  risk: 44700,
-  cool: 35000,
-  finale: 37500,
+  default: 40500,
+  energy: 39500,
+  bigGroup: 45500,
+  chain: 40500,
+  rainbow: 40500,
+  time: 41500,
+  sixColors: 42000,
+  steady: 44300,
+  combo: 40500,
+  starter: 39300,
+  risk: 51600,
+  cool: 40500,
+  finale: 44900,
 };
 
 export function dailyThreeStar(modifierId?: string | null): number {

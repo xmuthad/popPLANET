@@ -54,15 +54,15 @@ describe('每日星级', () => {
     expect(dailyStars(9999)).toBe(0);
     expect(dailyStars(10000)).toBe(1);
     expect(dailyStars(25000)).toBe(2);
-    expect(dailyStars(34000)).toBe(3);
+    expect(dailyStars(40500)).toBe(3);
     expect(dailyStars(999999)).toBe(3);
     expect(DAILY_GOALS).toHaveLength(3);
   });
 
   it('三星线按当天固定词条校准，且同一天所有玩家一致', () => {
-    expect(dailyThreeStar(null)).toBe(34000);
+    expect(dailyThreeStar(null)).toBe(40500);
     expect(dailyThreeStar('risk')).toBeGreaterThan(dailyThreeStar(null));
-    expect(dailyThreeStar('chain')).toBeLessThan(dailyThreeStar(null));
+    expect(dailyThreeStar('chain')).toBeLessThanOrEqual(dailyThreeStar(null));
     for (const mod of MODIFIERS) {
       const goals = dailyGoals(mod.id);
       expect(goals).toHaveLength(3);

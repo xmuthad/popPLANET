@@ -27,24 +27,53 @@ import {
 } from '../core/modifiers';
 import { QuestTracker, grantQuestTimeBonus } from '../core/quests';
 import {
-  DAILY_GOALS,
+  DailyGoal,
   DailyState,
+  STREAK_REWARD_DAYS,
+  claimStreakReward,
   dailyChallenge,
+  dailyGoals,
   dailyStars,
   nextDailyReward,
   parseDailyState,
   recordDailyResult,
   serializeDailyState,
   shiftDateKey,
+  streakRewardReady,
   todayProgress,
 } from '../core/daily';
+import {
+  ACHIEVEMENTS,
+  ACHIEVEMENT_COUNT,
+  AchievementState,
+  RunSummary,
+  parseAchievementState,
+  recordAchievementRun,
+  serializeAchievementState,
+} from '../core/achievements';
+import {
+  ThemeState,
+  parseThemeState,
+  selectTheme,
+  serializeThemeState,
+  themeById,
+  unlockTheme,
+} from '../core/themes';
+import {
+  WeeklyState,
+  parseWeeklyState,
+  recordWeeklyResult,
+  serializeWeeklyState,
+  weeklyChallenge,
+  weeklyConfig,
+} from '../core/weekly';
 import { masteryOf } from '../core/progress';
 import { ArtSet, loadArt } from './Art';
 import { BoardView } from './BoardView';
 import { FxLayer } from './FxLayer';
 import { Haptics } from './Haptics';
 import { Hud } from './Hud';
-import type { ResultStat, ResultView } from './Hud';
+import type { AchievementItem, AchievementView, ResultStat, ResultView } from './Hud';
 import { Sfx } from './Sfx';
 import { TurnAnimator } from './TurnAnimator';
 import { ACCENT, INK_SOFT, createGlassPanel, createSprite, createStretched } from './ui';
@@ -66,6 +95,10 @@ const GUIDE_MODES: readonly GameMode[] = ['timed', 'wrap', 'merge', 'shooter'];
 const KEY_BEST_PREFIX = 'pop.best.';
 const KEY_PLAYS_PREFIX = 'pop.plays.';
 const KEY_DAILY = 'pop.daily.v1';
+/** 成就、主题与每周挑战各自独立存档，互不影响 */
+const KEY_ACHIEVEMENTS = 'pop.ach.v1';
+const KEY_THEMES = 'pop.themes.v1';
+const KEY_WEEKLY = 'pop.weekly.v1';
 /** 泡泡纸的最佳战绩：最快一张、最多张数 */
 const KEY_WRAP_FASTEST = 'pop.wrap.fastest';
 const KEY_WRAP_SHEETS = 'pop.wrap.sheets';
@@ -144,6 +177,42 @@ function readDailyState(): DailyState {
   }
 }
 
+/** 读取成就存档；坏数据回退成空档，不影响启动 */
+function readAchievements(): AchievementState {
+  try {
+    return parseAchievementState(sys.localStorage.getItem(KEY_ACHIEVEMENTS));
+  } catch {
+    return parseAchievementState(null);
+  }
+}
+
+/** 读取主题存档；未解锁任何奖励时只有默认绯红 */
+function readThemes(): ThemeState {
+  try {
+    return parseThemeState(sys.localStorage.getItem(KEY_THEMES));
+  } catch {
+    return parseThemeState(null);
+  }
+}
+
+/** 读取每周挑战存档；跨周后由 recordWeeklyResult 自动重置 */
+function readWeekly(): WeeklyState {
+  try {
+    return parseWeeklyState(sys.localStorage.getItem(KEY_WEEKLY));
+  } catch {
+    return parseWeeklyState(null);
+  }
+}
+
+/** 统一写存档文本；存储不可用时只丢记忆，不影响本局 */
+function saveText(key: string, text: string): void {
+  try {
+    sys.localStorage.setItem(key, text);
+  } catch {
+    // 隐私模式或容量不足时静默降级
+  }
+}
+
 function saveBest(mode: GameMode, score: number): void {
   try {
     sys.localStorage.setItem(KEY_BEST_PREFIX + mode, String(score));
@@ -212,6 +281,12 @@ export class GameApp extends Component {
   /** 是否正在玩今日挑战；它复用限时模式，但使用当天固定种子 */
   private daily = false;
   private dailyState: DailyState = readDailyState();
+  /** 是否正在玩本周挑战；固定种子 + 本周特殊规则，与每日挑战互斥 */
+  private weekly = false;
+  private weeklyState: WeeklyState = readWeekly();
+  /** 成就与主题全部本地保存，不依赖服务器 */
+  private achievementState: AchievementState = readAchievements();
+  private themeState: ThemeState = readThemes();
   /** 本局选中的词条；null 表示未选（首次搭建界面时的占位局） */
   private modifier: Modifier | null = null;
   /** 限时模式当前幕，驱动颜色数、得分倍率与特殊泡泡 */
@@ -313,6 +388,8 @@ export class GameApp extends Component {
     this.animator = animator;
 
     hud.setAudioSettings(this.soundOn, this.hapticOn);
+    // 收藏主题只改 HUD 强调色，不新增美术资源
+    hud.setAccent(themeById(this.themeState.selected).accent);
     hud.onToggleSound = (on) => {
       this.soundOn = on;
       sfx.enabled = on;
@@ -330,19 +407,31 @@ export class GameApp extends Component {
     hud.onRestart = () => {
       sfx.play('button', 0.6);
       this.haptics.vibrate('light');
-      this.newGame();
+      // 重新开始时沿用当前挑战状态：每日/每周挑战继续用同一个固定种子
+      this.newGame(this.mode, this.daily, this.weekly);
     };
     hud.onModeChange = (mode) => {
       sfx.play('button', 0.6);
       this.haptics.vibrate('light');
-      this.newGame(mode, false);
+      this.newGame(mode, false, false);
     };
     hud.onDaily = () => {
       sfx.play('button', 0.6);
       this.haptics.vibrate('medium');
-      this.newGame('timed', true);
+      this.newGame('timed', true, false);
+    };
+    hud.onWeekly = () => {
+      sfx.play('button', 0.6);
+      this.haptics.vibrate('medium');
+      this.newGame('timed', false, true);
+    };
+    hud.onAchievements = () => {
+      sfx.play('button', 0.6);
+      this.openAchievements();
     };
     hud.dailySummary = () => this.dailySummary();
+    hud.dailyGoalList = () => this.currentDailyGoals();
+    hud.weeklySummary = () => this.weeklySummary();
     hud.modeSummary = (mode) => this.modeSummary(mode);
     hud.onMenuOpen = () => {
       // 菜单打开后不再回放入场/动画期间缓存的点击
@@ -356,8 +445,8 @@ export class GameApp extends Component {
     this.initializing = false;
   }
 
-  /** 新开一局：普通模式先选词条，每日挑战使用当天固定词条 */
-  private newGame(mode: GameMode = this.mode, daily = this.daily): void {
+  /** 新开一局：普通模式先选词条，每日/每周挑战使用固定种子与固定规则 */
+  private newGame(mode: GameMode = this.mode, daily = this.daily, weekly = this.weekly): void {
     if (!this.board || !this.hud) return;
     this.session++;
     this.busy = true;
@@ -367,6 +456,8 @@ export class GameApp extends Component {
     this.finished = false;
     this.mode = mode;
     this.daily = mode === 'timed' && daily;
+    // 每日与每周互斥：同一天先选了每日挑战时，每周挑战让位
+    this.weekly = mode === 'timed' && weekly && !this.daily;
     this.timedCombo.reset();
     this.quests.reset();
     this.questBonusGranted = 0;
@@ -386,6 +477,12 @@ export class GameApp extends Component {
     }
     if (this.daily) {
       this.startGame(mode, true, dailyModifier(dailyChallenge().key));
+      return;
+    }
+    // 每周挑战由本周规则替代词条，直接开局
+    if (this.weekly) {
+      this.pendingMode = null;
+      this.startGame(mode, false, null);
       return;
     }
     const choices = pickModifierChoices(
@@ -416,12 +513,19 @@ export class GameApp extends Component {
     hud.hideModifierChoices();
 
     const info = modeInfo(mode);
-    const cfg = applyModifier({ ...DEFAULT_CONFIG, timeLimit: info.timeLimit }, mod);
+    // 每周挑战用本周规则覆盖默认配置，其余模式按词条折算
+    const cfg = this.weekly
+      ? weeklyConfig()
+      : applyModifier({ ...DEFAULT_CONFIG, timeLimit: info.timeLimit }, mod);
     this.comboMax = cfg.comboBonusMax;
 
     if (isPopMode(mode)) {
       this.arcade = null;
-      const seed = daily ? dailyChallenge().seed : Date.now() >>> 0;
+      const seed = this.daily
+        ? dailyChallenge().seed
+        : this.weekly
+          ? weeklyChallenge().seed
+          : Date.now() >>> 0;
       this.engine = new PopEngine(cfg, seed, mod);
       this.act = timedActAt(0, cfg.colors, cfg.timeLimit);
       this.engine.setAct(this.act);
@@ -441,10 +545,16 @@ export class GameApp extends Component {
     }
 
     this.remaining = isPopMode(mode) ? cfg.timeLimit : info.timeLimit;
-    this.best = this.daily
-      ? todayProgress(this.dailyState, dailyChallenge().key).best
-      : readBest(mode);
+    if (this.daily) {
+      this.best = todayProgress(this.dailyState, dailyChallenge().key).best;
+    } else if (this.weekly) {
+      const key = weeklyChallenge().key;
+      this.best = this.weeklyState.key === key ? this.weeklyState.best : 0;
+    } else {
+      this.best = readBest(mode);
+    }
     hud.setDaily(this.daily);
+    hud.setWeekly(this.weekly);
     hud.setMode(mode);
     hud.setScore(0);
     hud.setBest(this.best);
@@ -455,7 +565,12 @@ export class GameApp extends Component {
     board.setSpecials(NO_SPECIALS);
     const state = this.engine ? this.engine.board : this.arcade!.board;
     board.sync(state, true);
-    if (mod) hud.showBanner(`${mod.name} · ${mod.desc}`);
+    if (this.weekly) {
+      const challenge = weeklyChallenge();
+      hud.showBanner(`${challenge.rule.name} · ${challenge.rule.desc}`);
+    } else if (mod) {
+      hud.showBanner(`${mod.name} · ${mod.desc}`);
+    }
 
     const session = this.session;
     const introDuration = board.introDuration;
@@ -997,31 +1112,76 @@ export class GameApp extends Component {
     // 最高分在终局时立即落盘，避免玩家在菜单里直接切模式而丢记录
     let isNew = score > this.best;
     let stars = 0;
+    let weeklyCleared = false;
+    let reward = '';
     if (this.daily) {
       // 每日挑战只更新今天的最佳与星级，不污染普通限时模式的最高分
       const today = dailyChallenge();
+      const goals = this.currentDailyGoals();
       const next = recordDailyResult(
         this.dailyState,
         today.key,
         shiftDateKey(today.key, -1),
         score,
+        goals,
       );
       this.dailyState = next;
       // 结算展示本局星级；存档里的 todayStars 仍保留历史最高星
-      stars = dailyStars(score);
+      stars = dailyStars(score, goals);
       isNew = score > this.best;
       this.best = todayProgress(next, today.key).best;
-      try {
-        sys.localStorage.setItem(KEY_DAILY, serializeDailyState(next));
-      } catch {
-        // 存储不可用时本局仍可结算，只是无法保留连续天数
+      saveText(KEY_DAILY, serializeDailyState(next));
+    } else if (this.weekly) {
+      // 每周挑战：目标达成后立即解锁本周奖励主题，并记录已领取
+      const challenge = weeklyChallenge();
+      const before = this.weeklyState.key === challenge.key ? this.weeklyState.best : 0;
+      const recorded = recordWeeklyResult(this.weeklyState, challenge.key, score, challenge.target);
+      this.weeklyState = recorded.state;
+      weeklyCleared = recorded.cleared;
+      isNew = score > before;
+      this.best = recorded.state.best;
+      saveText(KEY_WEEKLY, serializeWeeklyState(recorded.state));
+      if (recorded.cleared) {
+        const theme = themeById(challenge.rewardTheme);
+        this.themeState = unlockTheme(this.themeState, challenge.rewardTheme);
+        saveText(KEY_THEMES, serializeThemeState(this.themeState));
+        reward = `本周目标达成 · 解锁「${theme.name}」主题`;
+      } else {
+        reward = `本周最佳 ${recorded.state.best.toLocaleString()} / 目标 ${challenge.target.toLocaleString()}`;
       }
     } else if (isNew) {
       this.best = score;
       saveBest(this.mode, score);
     }
 
-    const view = this.buildResultView(score, hint, title, isNew, stars);
+    // 成就与主题奖励全部本地结算：解锁后立即持久化，重启仍保留
+    const recordedRun = recordAchievementRun(
+      this.achievementState,
+      this.buildRunSummary(score, stars, weeklyCleared),
+    );
+    this.achievementState = recordedRun.state;
+    let themed = false;
+    for (const def of recordedRun.unlocked) {
+      if (!def.theme) continue;
+      this.themeState = unlockTheme(this.themeState, def.theme);
+      themed = true;
+    }
+    saveText(KEY_ACHIEVEMENTS, serializeAchievementState(this.achievementState));
+    if (themed) saveText(KEY_THEMES, serializeThemeState(this.themeState));
+
+    const unlockedNames = recordedRun.unlocked.map((def) =>
+      def.theme ? `${def.name}（${themeById(def.theme).name}主题）` : def.name,
+    );
+
+    const view = this.buildResultView(
+      score,
+      hint,
+      title,
+      isNew,
+      stars,
+      unlockedNames,
+      reward,
+    );
     // 选择页打开时不叠结算，等玩家关掉菜单后再展示
     if (hud.menuOpen) {
       this.pendingResult = view;
@@ -1033,6 +1193,46 @@ export class GameApp extends Component {
     hud.showResult(view);
   }
 
+  /** 把本局数据整理成成就系统需要的累计统计 */
+  private buildRunSummary(score: number, stars: number, weeklyCleared: boolean): RunSummary {
+    const summary: RunSummary = {
+      mode: this.mode,
+      score,
+      dateKey: dailyChallenge().key,
+      daily: this.daily,
+      dailyStars: stars,
+      streak: this.dailyState.streak,
+      weekly: this.weekly,
+      weeklyClear: weeklyCleared,
+    };
+    const engine = this.engine;
+    if (engine) {
+      summary.overdrives = engine.overdriveCount;
+      summary.bestChain = engine.bestChain;
+      summary.popped = engine.totalPopped;
+      return summary;
+    }
+    const arcade = this.arcade;
+    if (!arcade) return summary;
+    if (arcade.id === 'wrap') {
+      const wrap = arcade as WrapMode;
+      summary.bestChain = wrap.bestCombo;
+      summary.popped = wrap.count;
+      summary.wrapSheets = wrap.sheets;
+      summary.fastestSheet = wrap.fastestSheet;
+    } else if (arcade.id === 'merge') {
+      const merge = arcade as MergeMode;
+      summary.bestChain = merge.bestCombo;
+      summary.mergeMaxLevel = merge.maxLevel;
+      summary.mergeLevel5 = merge.level5Merges;
+    } else {
+      const shooter = arcade as ShooterMode;
+      summary.bestChain = shooter.bestCombo;
+      summary.popped = shooter.cleared;
+    }
+    return summary;
+  }
+
   /** 按当前模式组装结算面板：分数、统计和下一目标 */
   private buildResultView(
     score: number,
@@ -1040,18 +1240,29 @@ export class GameApp extends Component {
     title: string,
     isNew: boolean,
     stars: number,
+    achievements: string[],
+    reward: string,
   ): ResultView {
     let nextGoal: string;
-    if (this.mode === 'wrap') {
+    if (this.weekly) {
+      const challenge = weeklyChallenge();
+      const gap = Math.max(0, challenge.target - score);
+      nextGoal = gap > 0
+        ? `距本周目标还差 ${gap.toLocaleString()} 分 · 下周规则轮换`
+        : '本周目标已达成 · 下周规则轮换';
+    } else if (this.mode === 'wrap') {
       const fastest = readNumber(KEY_WRAP_FASTEST, 0);
       const sheets = readNumber(KEY_WRAP_SHEETS, 0);
       nextGoal =
         `最快 ${fastest > 0 ? `${fastest.toFixed(1)}s` : '—'} · 最多 ${sheets} 张 · ` +
         `最高 ${this.best.toLocaleString()}`;
     } else if (this.daily) {
-      const next = DAILY_GOALS[stars];
-      const gap = this.best > score ? `刷新今日最佳还差 ${(this.best - score).toLocaleString()} 分 · ` : '';
-      nextGoal = next ? `${gap}下一颗星 ${next.score.toLocaleString()} 分` : `${gap}今日三星达成！`;
+      const goals = this.currentDailyGoals();
+      const next = goals[stars];
+      const gap = this.best > score ? `刷新最佳差 ${(this.best - score).toLocaleString()} · ` : '';
+      nextGoal = next
+        ? `${gap}下一颗星 ${next.score.toLocaleString()} 分`
+        : `${gap}今日三星达成！`;
     } else if (isNew) {
       nextGoal = '刷新纪录！下一局继续挑战';
     } else {
@@ -1063,13 +1274,16 @@ export class GameApp extends Component {
       score,
       best: this.best,
       isNew,
-      title: this.daily ? '今日挑战完成' : title,
+      title: this.daily ? '今日挑战完成' : this.weekly ? '每周挑战完成' : title,
       hint,
       stats: this.currentStats(),
       nextGoal,
       againText: '再来一局',
       dailyStars: stars,
       daily: this.daily,
+      weekly: this.weekly,
+      achievements,
+      reward: reward || undefined,
     };
   }
 
@@ -1082,7 +1296,9 @@ export class GameApp extends Component {
         { label: '最大连锁', value: `${engine.bestChain}` },
         { label: '暴走', value: `${engine.overdriveCount} 次` },
         { label: '操作', value: `${engine.moves} 步` },
-        { label: '词条', value: this.modifier?.name ?? '无' },
+        this.weekly
+          ? { label: '本周规则', value: weeklyChallenge().rule.name }
+          : { label: '词条', value: this.modifier?.name ?? '无' },
       ];
     }
     const arcade = this.arcade;
@@ -1101,6 +1317,7 @@ export class GameApp extends Component {
       const merge = arcade as MergeMode;
       return [
         { label: '合成', value: `${merge.merges} 次` },
+        { label: '五级合成', value: `${merge.level5Merges} 次` },
         { label: '最高连击', value: `${merge.bestCombo}` },
         { label: '用时', value: `${merge.elapsed.toFixed(0)}s` },
       ];
@@ -1114,19 +1331,98 @@ export class GameApp extends Component {
     ];
   }
 
-  /** 菜单上的每日挑战摘要：今日星级、连续天数、明日奖励 */
+  /** 今天的三星目标：随当天固定词条校准，同一天所有玩家一致 */
+  private currentDailyGoals(): readonly DailyGoal[] {
+    return dailyGoals(dailyModifier(dailyChallenge().key).id);
+  }
+
+  /** 菜单上的每日挑战摘要：今日星级、连续天数与 7 天奖励状态 */
   private dailySummary(): string {
     const today = dailyChallenge();
     const progress = todayProgress(this.dailyState, today.key);
     const playedToday = this.dailyState.lastDate === today.key;
     const playedYesterday = this.dailyState.lastDate === shiftDateKey(today.key, -1);
     const streak = playedToday || playedYesterday ? this.dailyState.streak : 0;
-    const streakText = playedToday
-      ? `连续 ${streak} 天`
-      : playedYesterday
-        ? `连续 ${streak} 天（今天待续）`
+    const rewardText = streakRewardReady(this.dailyState)
+      ? '7 天奖励可领'
+      : streak > 0
+        ? `明日：${nextDailyReward(streak)}`
         : '今天还没玩';
-    return `今日 ${progress.stars}/3 星 · ${streakText} · 明日奖励：${nextDailyReward(streak)}`;
+    return `今日 ${progress.stars}/3★ · 连续 ${streak} 天 · ${rewardText}`;
+  }
+
+  /** 菜单上的每周挑战摘要：本周规则、目标与达成状态 */
+  private weeklySummary(): string {
+    const challenge = weeklyChallenge();
+    const current = this.weeklyState.key === challenge.key;
+    const best = current ? this.weeklyState.best : 0;
+    const status = current && this.weeklyState.claimed
+      ? '已达成'
+      : best > 0
+        ? `最佳 ${best.toLocaleString()}`
+        : '未挑战';
+    return `${challenge.rule.name} · ${status} / ${challenge.target.toLocaleString()}`;
+  }
+
+  /** 打开成就与收藏面板：徽章墙 + 连续奖励 + 主题切换 */
+  private openAchievements(): void {
+    const hud = this.hud;
+    if (!hud || hud.achievementsOpen) return;
+    hud.openAchievements(this.buildAchievementsView());
+  }
+
+  private buildAchievementsView(): AchievementView {
+    const owned = new Set(this.achievementState.unlocked);
+    const items: AchievementItem[] = ACHIEVEMENTS.map((def) => {
+      const theme = def.theme ? themeById(def.theme) : null;
+      return {
+        id: def.id,
+        name: def.name,
+        desc: def.desc,
+        unlocked: owned.has(def.id),
+        themeId: theme?.id,
+        themeName: theme?.name,
+        selected: theme ? this.themeState.selected === theme.id : false,
+      };
+    });
+    const today = dailyChallenge();
+    const active = this.dailyState.lastDate === today.key ||
+      this.dailyState.lastDate === shiftDateKey(today.key, -1);
+    return {
+      unlocked: owned.size,
+      total: ACHIEVEMENT_COUNT,
+      items,
+      streakDays: active ? this.dailyState.streak : 0,
+      streakReady: streakRewardReady(this.dailyState),
+      streakClaimed: this.dailyState.claimedStreak >= STREAK_REWARD_DAYS,
+      onClaimStreak: () => this.claimStreak(),
+      onPickedTheme: (id) => this.pickTheme(id),
+    };
+  }
+
+  /** 领取连续 7 天奖励：解锁樱粉主题并立即持久化 */
+  private claimStreak(): void {
+    if (!streakRewardReady(this.dailyState)) return;
+    this.dailyState = claimStreakReward(this.dailyState);
+    this.themeState = unlockTheme(this.themeState, 'sakura');
+    saveText(KEY_DAILY, serializeDailyState(this.dailyState));
+    saveText(KEY_THEMES, serializeThemeState(this.themeState));
+    this.sfx?.play('super');
+    this.haptics.vibrate('heavy');
+    this.hud?.setAccent(themeById(this.themeState.selected).accent);
+    this.hud?.refreshAchievements(this.buildAchievementsView());
+    this.hud?.showToast('奖励领取 · 樱粉主题已解锁');
+  }
+
+  /** 切换收藏主题：只改 HUD 强调色 */
+  private pickTheme(id: string): void {
+    const next = selectTheme(this.themeState, id);
+    if (next === this.themeState) return;
+    this.themeState = next;
+    saveText(KEY_THEMES, serializeThemeState(next));
+    this.sfx?.play('button', 0.5);
+    this.hud?.setAccent(themeById(next.selected).accent);
+    this.hud?.refreshAchievements(this.buildAchievementsView());
   }
 
   /** 菜单模式按钮第二行：最佳成绩、游玩次数和精通等级 */

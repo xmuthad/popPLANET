@@ -6,6 +6,15 @@ export const INK_SOFT = new Color(43, 45, 91, 150);
 export const CARD = new Color(255, 255, 255, 255);
 export const ACCENT = new Color(255, 122, 138, 255);
 
+/** 把 #rrggbb 转成 Color，用于运行时切换配色主题 */
+export function hexColor(hex: string): Color {
+  const value = hex.replace('#', '');
+  const r = Number.parseInt(value.slice(0, 2), 16) || 0;
+  const g = Number.parseInt(value.slice(2, 4), 16) || 0;
+  const b = Number.parseInt(value.slice(4, 6), 16) || 0;
+  return new Color(r, g, b, 255);
+}
+
 export function createNode(name: string, parent?: Node, width = 0, height = 0): Node {
   const node = new Node(name);
   node.layer = Layers.Enum.UI_2D;

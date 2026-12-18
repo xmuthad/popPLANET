@@ -1,17 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import { PopEngine } from '../assets/scripts/core/engine';
 import { DEFAULT_CONFIG } from '../assets/scripts/core/config';
+import { MODIFIERS } from '../assets/scripts/core/modifiers';
 import {
   DAILY_GOALS,
   EMPTY_DAILY_STATE,
+  STREAK_REWARD_DAYS,
+  claimStreakReward,
   dailyChallenge,
+  dailyGoals,
   dailySeed,
   dailyStars,
+  dailyThreeStar,
   dateKey,
   nextDailyReward,
   parseDailyState,
   recordDailyResult,
   shiftDateKey,
+  streakRewardReady,
   todayProgress,
 } from '../assets/scripts/core/daily';
 
@@ -48,9 +54,24 @@ describe('每日星级', () => {
     expect(dailyStars(9999)).toBe(0);
     expect(dailyStars(10000)).toBe(1);
     expect(dailyStars(25000)).toBe(2);
-    expect(dailyStars(45000)).toBe(3);
+    expect(dailyStars(34000)).toBe(3);
     expect(dailyStars(999999)).toBe(3);
     expect(DAILY_GOALS).toHaveLength(3);
+  });
+
+  it('三星线按当天固定词条校准，且同一天所有玩家一致', () => {
+    expect(dailyThreeStar(null)).toBe(34000);
+    expect(dailyThreeStar('risk')).toBeGreaterThan(dailyThreeStar(null));
+    expect(dailyThreeStar('chain')).toBeLessThan(dailyThreeStar(null));
+    for (const mod of MODIFIERS) {
+      const goals = dailyGoals(mod.id);
+      expect(goals).toHaveLength(3);
+      // 三星线必须高于二星线，否则三颗星失去意义
+      expect(goals[2].score).toBeGreaterThan(goals[1].score);
+      expect(goals[2].score).toBe(dailyThreeStar(mod.id));
+      expect(dailyStars(dailyThreeStar(mod.id), goals)).toBe(3);
+      expect(dailyStars(dailyThreeStar(mod.id) - 1, goals)).toBe(2);
+    }
   });
 });
 
@@ -107,5 +128,34 @@ describe('每日存档与连续天数', () => {
     expect(nextDailyReward(1)).toBe('贴纸');
     expect(nextDailyReward(3)).toBe('徽章');
     expect(nextDailyReward(4)).toBe('贴纸');
+  });
+
+  it('连续 7 天奖励可以领取且只领取一次', () => {
+    let state = { ...EMPTY_DAILY_STATE };
+    expect(streakRewardReady(state)).toBe(false);
+    // 连续 7 天：从第 1 天一路续到第 7 天
+    let key = '2026-12-01';
+    for (let day = 0; day < STREAK_REWARD_DAYS; day++) {
+      state = recordDailyResult(state, key, shiftDateKey(key, -1), 12000);
+      key = shiftDateKey(key, 1);
+    }
+    expect(state.streak).toBe(STREAK_REWARD_DAYS);
+    expect(streakRewardReady(state)).toBe(true);
+
+    const claimed = claimStreakReward(state);
+    expect(claimed.claimedStreak).toBe(STREAK_REWARD_DAYS);
+    expect(streakRewardReady(claimed)).toBe(false);
+    // 再次领取不会改变存档
+    expect(claimStreakReward(claimed)).toBe(claimed);
+    // claimedStreak 会随存档持久化
+    expect(parseDailyState(JSON.stringify(claimed)).claimedStreak).toBe(STREAK_REWARD_DAYS);
+  });
+
+  it('每日词条目标会写入存档星级', () => {
+    const goals = dailyGoals('risk');
+    const next = recordDailyResult({ ...EMPTY_DAILY_STATE }, today, yesterday, dailyThreeStar('risk'), goals);
+    expect(next.todayStars).toBe(3);
+    const lower = recordDailyResult({ ...EMPTY_DAILY_STATE }, today, yesterday, 30000, goals);
+    expect(lower.todayStars).toBe(2);
   });
 });

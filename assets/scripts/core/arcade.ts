@@ -341,6 +341,10 @@ export class MergeMode implements ArcadeMode {
   score = 0;
   over = false;
   merges = 0;
+  /** 本局合成到的最高等级 */
+  maxLevel = 0;
+  /** 本局合成出 5 级的次数 */
+  level5Merges = 0;
   remaining: number;
   elapsed = 0;
   bestCombo = 0;
@@ -432,6 +436,8 @@ export class MergeMode implements ArcadeMode {
     const gainedScore = Math.round(gained * comboScoreMultiplier(combo, this.cfg.comboBonusMax));
     this.score += gainedScore;
     this.merges++;
+    this.maxLevel = Math.max(this.maxLevel, next);
+    if (next >= MAX_LEVEL) this.level5Merges++;
     return { popped: poppedCells, fall, gained: gainedScore, combo };
   }
 
@@ -447,6 +453,8 @@ export class MergeMode implements ArcadeMode {
     this.selectedIndex = null;
     this.score = 0;
     this.merges = 0;
+    this.maxLevel = 0;
+    this.level5Merges = 0;
     this.elapsed = 0;
     this.bestCombo = 0;
     this.remaining = this.cfg.timeLimit || 90;

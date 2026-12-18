@@ -1,6 +1,6 @@
 import { Button, Color, Graphics, Label, Node, SafeArea, Sprite, Tween, UIOpacity, Vec2, Vec3, Widget, tween } from 'cc';
 import { GameMode, MODES } from '../core/config';
-import { DAILY_GOALS } from '../core/daily';
+import { DAILY_GOALS, DailyGoal } from '../core/daily';
 import type { Modifier } from '../core/modifiers';
 import type { QuestProgress } from '../core/quests';
 import { ArtSet } from './Art';
@@ -17,6 +17,7 @@ import {
   createRoundRect,
   createSprite,
   createStretched,
+  hexColor,
 } from './ui';
 
 /** 结算面板里的一项统计 */
@@ -38,6 +39,36 @@ export interface ResultView {
   againText: string;
   dailyStars: number;
   daily: boolean;
+  /** 每周挑战：结算里把最高分写成「本周最佳」 */
+  weekly?: boolean;
+  /** 本局新解锁的成就名，结算后逐个弹 toast */
+  achievements?: string[];
+  /** 每周挑战 / 连续奖励的额外奖励文案 */
+  reward?: string;
+}
+
+/** 成就墙上的一个条目 */
+export interface AchievementItem {
+  id: string;
+  name: string;
+  desc: string;
+  unlocked: boolean;
+  /** 解锁奖励主题；没有奖励时为空 */
+  themeId?: string;
+  themeName?: string;
+  /** 当前正在使用的主题 */
+  selected?: boolean;
+}
+
+export interface AchievementView {
+  unlocked: number;
+  total: number;
+  items: AchievementItem[];
+  streakDays: number;
+  streakReady: boolean;
+  streakClaimed: boolean;
+  onClaimStreak: () => void;
+  onPickedTheme: (themeId: string) => void;
 }
 
 /** 顶部的标题和分数、底部的重新开始按钮、结束面板 */
@@ -45,8 +76,14 @@ export class Hud {
   readonly node: Node;
   onRestart: () => void = () => {};
   onDaily: () => void = () => {};
+  onWeekly: () => void = () => {};
+  onAchievements: () => void = () => {};
   /** 菜单需要最新每日进度时回调，返回一行摘要 */
   dailySummary: () => string = () => '';
+  /** 每日三星目标随当天固定词条变化 */
+  dailyGoalList: () => readonly DailyGoal[] = () => DAILY_GOALS;
+  /** 每周挑战摘要 */
+  weeklySummary: () => string = () => '';
   /** 菜单需要某个模式的最佳成绩、游玩次数和精通等级 */
   modeSummary: (mode: GameMode) => string = () => '';
   onModeChange: (mode: GameMode) => void = () => {};
@@ -65,6 +102,16 @@ export class Hud {
   private restartConfirm: Node | null = null;
   /** 开局三选一词条面板 */
   private choices: Node | null = null;
+  /** 成就与收藏面板 */
+  private achievements: Node | null = null;
+  /** 当前强调色，可被主题奖励替换 */
+  private accent: Color = ACCENT;
+  private weeklyActive = false;
+  private statusDanger = false;
+  private lastEnergy = 0;
+  private lastEnergyMax = 1;
+  private achPending: string[] = [];
+  private achShowing = false;
   private shooterQueue: Node | null = null;
   private shooterQueueSprites: Sprite[] = [];
   private currentMode: GameMode = 'timed';
@@ -290,7 +337,7 @@ export class Hud {
     }
     this.frenzyLabel.node.active = true;
     this.frenzyLabel.string = `${this.frenzyPrefix} ${left.toFixed(1)}s`;
-    this.frenzyLabel.color = ACCENT;
+    this.frenzyLabel.color = this.accent;
     this.frenzyOpacity.opacity = 255;
     // 最后两秒闪烁，提示窗口快结束
     if (left < 2) {
@@ -359,7 +406,7 @@ export class Hud {
 
   /** 顶部显示当前模式的最高分 */
   setBest(score: number): void {
-    const caption = this.dailyActive ? '今日最佳' : '最高';
+    const caption = this.dailyActive ? '今日最佳' : this.weeklyActive ? '本周最佳' : '最高';
     this.bestLabel.string = score > 0 ? `${caption} ${score}` : `${caption} —`;
   }
 
@@ -368,10 +415,28 @@ export class Hud {
     this.dailyActive = active;
   }
 
+  /** 切换每周挑战状态，顶部最佳改成「本周最佳」 */
+  setWeekly(active: boolean): void {
+    this.weeklyActive = active;
+  }
+
+  /** 换配色主题：只改代码里的强调色，不依赖新美术 */
+  setAccent(hex: string): void {
+    this.accent = hexColor(hex);
+    this.comboLabel.color = this.accent;
+    this.questToast.color = this.accent;
+    this.frenzyLabel.color = this.accent;
+    if (this.statusLabel.string.length > 0) {
+      this.statusLabel.color = this.statusDanger ? this.accent : INK_SOFT;
+    }
+    this.setEnergy(this.lastEnergy, this.lastEnergyMax);
+  }
+
   /** 更新模式状态文本，danger 时用强调色（最后 10 秒 / 最后 5 步） */
   setStatus(text: string, danger = false): void {
+    this.statusDanger = danger;
     this.statusLabel.string = text;
-    this.statusLabel.color = danger ? ACCENT : INK_SOFT;
+    this.statusLabel.color = danger ? this.accent : INK_SOFT;
   }
 
   /** 选择页是否打开，用来暂停倒计时 */
@@ -491,6 +556,165 @@ export class Hud {
     this.restartButton.active = true;
   }
 
+  /** 成就解锁 toast：排队显示，节点放在最上层，结算面板打开时也看得到 */
+  showAchievement(name: string): void {
+    this.showToast(`成就解锁 · ${name}`);
+  }
+
+  /** 通用顶部 toast：成就、领取奖励等短提示共用同一条队列 */
+  showToast(text: string): void {
+    this.achPending.push(text);
+    this.pumpAchievements();
+  }
+
+  private pumpAchievements(): void {
+    if (this.achShowing) return;
+    const text = this.achPending.shift();
+    if (!text) return;
+    this.achShowing = true;
+    const node = createNode('ach-toast', this.node);
+    node.setSiblingIndex(this.node.children.length - 1);
+    node.setPosition(0, 250);
+    createRoundRect('ach-toast-bg', node, 500, 64, 32, this.accent);
+    const label = createLabel('ach-toast-label', node, text, 22, CARD);
+    label.node.setPosition(0, 0);
+    const opacity = node.addComponent(UIOpacity);
+    opacity.opacity = 0;
+    node.setScale(0.9, 0.9, 1);
+    tween(opacity).to(0.15, { opacity: 255 }).start();
+    tween(node).to(0.2, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+    tween(node).delay(1.4).by(0.4, { position: new Vec3(0, 40, 0) }).start();
+    tween(opacity).delay(1.5).to(0.35, { opacity: 0 }).call(() => {
+      node.destroy();
+      this.achShowing = false;
+      this.pumpAchievements();
+    }).start();
+  }
+
+  get achievementsOpen(): boolean {
+    return this.achievements !== null;
+  }
+
+  /** 成就 / 徽章墙：2 列 × 13 行，26 个条目在 750×1334 内不溢出 */
+  openAchievements(view: AchievementView): void {
+    if (this.achievements) return;
+    const overlay = createStretched('achievements-overlay', this.node);
+    overlay.on(Node.EventType.TOUCH_END, () => {}, this);
+    this.addDim(overlay);
+
+    const card = this.panel('achievements-card', overlay, 660, 1020, false);
+    align(card, { center: true });
+    card.setScale(0.9, 0.9, 1);
+    const opacity = card.addComponent(UIOpacity);
+    opacity.opacity = 0;
+    tween(opacity).to(0.18, { opacity: 255 }).start();
+    tween(card).to(0.24, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+
+    const title = createLabel('ach-title', card, '成就与收藏', 38, INK);
+    title.node.setPosition(0, 468);
+    addTextShadow(title, new Color(255, 255, 255, 170), new Vec2(0, -3), 0);
+    const sub = createLabel(
+      'ach-sub',
+      card,
+      `已解锁 ${view.unlocked} / ${view.total} · 点击配色奖励可切换主题`,
+      19,
+      INK_SOFT,
+    );
+    sub.node.setPosition(0, 428);
+
+    if (view.streakReady) {
+      const claim = createButton(
+        'ach-claim',
+        card,
+        520,
+        56,
+        '领取连续 7 天奖励：解锁樱粉主题',
+        20,
+        this.accent,
+        CARD,
+        this.art.panelAccent,
+      );
+      claim.setPosition(0, 378);
+      claim.on(Button.EventType.CLICK, () => view.onClaimStreak(), this);
+    } else {
+      const streakText = view.streakClaimed
+        ? `连续 ${view.streakDays} 天 · 7 天奖励已领取`
+        : `连续 ${view.streakDays} 天 · 距 7 天奖励还差 ${Math.max(0, 7 - view.streakDays)} 天`;
+      const streak = createLabel('ach-streak', card, streakText, 19, INK_SOFT);
+      streak.node.setPosition(0, 378);
+    }
+
+    view.items.forEach((item, index) => {
+      const col = index % 2;
+      const row = Math.floor(index / 2);
+      const x = col === 0 ? -160 : 160;
+      const y = 320 - row * 56;
+      const cell = createButton(
+        `ach-${item.id}`,
+        card,
+        300,
+        50,
+        '',
+        17,
+        CARD,
+        item.unlocked ? INK : INK_SOFT,
+        this.art.panel,
+      );
+      cell.setPosition(x, y);
+      const name = createLabel('ach-name', cell, item.name, 17, item.unlocked ? INK : INK_SOFT);
+      name.node.setPosition(-70, 10);
+      name.horizontalAlign = Label.HorizontalAlign.LEFT;
+      let status = item.desc;
+      if (item.unlocked) {
+        if (item.themeName) {
+          status = item.selected ? `使用中 · ${item.themeName}` : `点击使用 ${item.themeName}`;
+        } else {
+          status = '已解锁';
+        }
+      }
+      const statusLabel = createLabel(
+        'ach-status',
+        cell,
+        status,
+        12,
+        item.unlocked ? this.accent : INK_SOFT,
+      );
+      statusLabel.node.setPosition(-70, -12);
+      statusLabel.horizontalAlign = Label.HorizontalAlign.LEFT;
+      if (item.unlocked && item.themeId && !item.selected) {
+        cell.on(Button.EventType.CLICK, () => view.onPickedTheme(item.themeId!), this);
+      }
+    });
+
+    const close = createButton('ach-close', card, 220, 64, '返回', 26, CARD, INK, this.art.panel);
+    close.setPosition(0, -452);
+    close.on(Button.EventType.CLICK, () => this.closeAchievements(), this);
+
+    this.achievements = overlay;
+    this.modeButton.active = false;
+    this.restartButton.active = false;
+  }
+
+  closeAchievements(): void {
+    if (!this.achievements) return;
+    this.achievements.destroy();
+    this.achievements = null;
+    if (!this.menu) {
+      this.modeButton.active = true;
+      this.restartButton.active = true;
+    }
+  }
+
+  refreshAchievements(view: AchievementView): void {
+    if (!this.achievements) {
+      this.openAchievements(view);
+      return;
+    }
+    this.achievements.destroy();
+    this.achievements = null;
+    this.openAchievements(view);
+  }
+
   /** 分数大于 0 时先确认，避免误触清掉本局成绩 */
   private requestRestart(): void {
     if (this.scoreTarget <= 0) {
@@ -571,15 +795,19 @@ export class Hud {
   setMode(mode: GameMode): void {
     this.currentMode = mode;
     const info = MODES.find((item) => item.id === mode);
-    if (info) this.modeLabel.string = this.dailyActive ? '每日挑战' : info.name;
+    if (info) {
+      this.modeLabel.string = this.dailyActive ? '每日挑战' : this.weeklyActive ? '每周挑战' : info.name;
+    }
   }
 
   /** 按比例填充能量条 */
   setEnergy(value: number, max: number): void {
+    this.lastEnergy = value;
+    this.lastEnergyMax = max;
     const ratio = max > 0 ? Math.max(0, Math.min(1, value / max)) : 0;
     this.energyGraphics.clear();
     if (ratio <= 0) return;
-    this.energyGraphics.fillColor = ACCENT;
+    this.energyGraphics.fillColor = this.accent;
     this.energyGraphics.roundRect(
       -this.energyWidth / 2,
       -this.energyHeight / 2,
@@ -643,7 +871,7 @@ export class Hud {
     addTextShadow(result, new Color(255, 255, 255, 190), new Vec2(0, -4), 2);
 
     // 本局分数和最高分同时展示，玩家不用切页面对比
-    const bestCaption = view.daily ? '今日最佳' : '最高分';
+    const bestCaption = view.daily ? '今日最佳' : view.weekly ? '本周最佳' : '最高分';
     const bestText = view.best > 0 ? view.best.toLocaleString() : '—';
     const bestLabel = createLabel('best-line', card, `${bestCaption} ${bestText}`, 23, INK_SOFT);
     bestLabel.node.setPosition(0, 74);
@@ -669,11 +897,14 @@ export class Hud {
     const goal = createLabel('next-goal', card, view.nextGoal, 21, INK_SOFT);
     goal.node.setPosition(0, -114);
 
-    if (view.daily) {
-      const stars = createLabel('daily-stars', card, starText(view.dailyStars), 34, ACCENT);
+    if (view.reward) {
+      const reward = createLabel('reward', card, view.reward, 24, this.accent);
+      reward.node.setPosition(0, -152);
+    } else if (view.daily) {
+      const stars = createLabel('daily-stars', card, starText(view.dailyStars), 34, this.accent);
       stars.node.setPosition(0, -152);
     } else if (view.isNew) {
-      const record = createLabel('record', card, '新纪录！', 26, ACCENT);
+      const record = createLabel('record', card, '新纪录！', 26, this.accent);
       record.node.setPosition(0, -152);
     }
 
@@ -705,6 +936,8 @@ export class Hud {
     this.overlay = overlay;
     this.restartButton.active = false;
     this.modeButton.active = false;
+    // 新成就 toast 放在结算面板之上，逐个弹出
+    for (const name of view.achievements ?? []) this.showAchievement(name);
   }
 
   hideGameOver(): void {
@@ -778,12 +1011,12 @@ export class Hud {
       this,
     );
 
-    // 每日挑战是限时模式的固定种子对局，放在四个常规模型上方作为主入口
-    const daily = createButton('menu-daily', card, 610, 92, '', 26, ACCENT, CARD, this.art.panelAccent);
-    daily.setPosition(0, 200);
-    const dailyTitle = createLabel('daily-title', daily, '每日挑战 · 固定棋盘', 28, CARD);
-    dailyTitle.node.setPosition(0, 16);
-    const dailyDetail = createLabel('daily-detail', daily, this.dailySummary(), 19, CARD);
+    // 每日 / 每周挑战并排，作为固定种子玩法的两个主入口
+    const daily = createButton('menu-daily', card, 300, 92, '', 24, this.accent, CARD, this.art.panelAccent);
+    daily.setPosition(-160, 200);
+    const dailyTitle = createLabel('daily-title', daily, '每日挑战', 25, CARD);
+    dailyTitle.node.setPosition(0, 18);
+    const dailyDetail = createLabel('daily-detail', daily, this.dailySummary(), 15, CARD);
     dailyDetail.node.setPosition(0, -20);
     daily.getChildByName('label')!.active = false;
     daily.on(
@@ -791,6 +1024,22 @@ export class Hud {
       () => {
         this.hideMenu();
         this.onDaily();
+      },
+      this,
+    );
+
+    const weekly = createButton('menu-weekly', card, 300, 92, '', 24, CARD, INK, this.art.panel);
+    weekly.setPosition(160, 200);
+    const weeklyTitle = createLabel('weekly-title', weekly, '每周挑战', 25, INK);
+    weeklyTitle.node.setPosition(0, 18);
+    const weeklyDetail = createLabel('weekly-detail', weekly, this.weeklySummary(), 15, INK_SOFT);
+    weeklyDetail.node.setPosition(0, -20);
+    weekly.getChildByName('label')!.active = false;
+    weekly.on(
+      Button.EventType.CLICK,
+      () => {
+        this.hideMenu();
+        this.onWeekly();
       },
       this,
     );
@@ -830,28 +1079,41 @@ export class Hud {
       );
     });
 
-    // 三星目标直接展示在菜单底部，开局前就给出明确追求
+    // 三星目标直接展示在菜单底部，开局前就给出明确追求；三星线随当天词条校准
     const goalCaption = createLabel('daily-goal-caption', card, '今日三星目标', 20, INK_SOFT);
     goalCaption.node.setPosition(0, -196);
-    DAILY_GOALS.forEach((goal, index) => {
+    this.dailyGoalList().forEach((goal, index) => {
       const label = createLabel(
         `daily-goal-${index}`,
         card,
         `${'★'.repeat(index + 1)}  ${goal.score.toLocaleString()}`,
-        20,
-        index === 0 ? INK_SOFT : ACCENT,
+        19,
+        index === 0 ? INK_SOFT : this.accent,
       );
       label.node.setPosition((index - 1) * 205, -232);
     });
 
-    // 底部：取消 / 玩法说明并排；首次进入必须选模式时只保留玩法说明
+    // 底部：取消 / 成就 / 玩法说明；首次进入必须选模式时保留成就和说明
     if (allowClose) {
-      const close = createButton('menu-close', card, 220, 64, '取消', 26, CARD, INK, this.art.panel);
-      close.setPosition(-120, -306);
+      const close = createButton('menu-close', card, 180, 64, '取消', 25, CARD, INK, this.art.panel);
+      close.setPosition(-190, -306);
       close.on(Button.EventType.CLICK, () => this.hideMenu(), this);
     }
-    const help = createButton('menu-help', card, 220, 64, '玩法说明', 26, CARD, INK, this.art.panel);
-    help.setPosition(allowClose ? 120 : 0, -306);
+    const achievements = createButton(
+      'menu-achievements',
+      card,
+      180,
+      64,
+      '成就',
+      25,
+      CARD,
+      INK,
+      this.art.panel,
+    );
+    achievements.setPosition(allowClose ? 0 : -95, -306);
+    achievements.on(Button.EventType.CLICK, () => this.onAchievements(), this);
+    const help = createButton('menu-help', card, 180, 64, '玩法说明', 24, CARD, INK, this.art.panel);
+    help.setPosition(allowClose ? 190 : 95, -306);
     help.on(Button.EventType.CLICK, () => this.openHelp(), this);
 
     this.menu = overlay;

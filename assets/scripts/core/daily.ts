@@ -4,18 +4,55 @@ export interface DailyGoal {
   label: string;
 }
 
-export const DAILY_GOALS: readonly DailyGoal[] = [
-  { score: 10000, label: '本局达到 10,000 分' },
-  { score: 25000, label: '本局达到 25,000 分' },
-  { score: 45000, label: '本局达到 45,000 分' },
-];
+/**
+ * 三星线按当天固定词条校准：以随机策略 p85 附近为目标，使三星率落在 10%–20%。
+ * 词条分数越高，三星线相应上移；同一天所有玩家使用同一条线。
+ */
+export const DAILY_THREE_STAR: Readonly<Record<string, number>> = {
+  default: 34000,
+  energy: 33000,
+  bigGroup: 36000,
+  chain: 32000,
+  rainbow: 35000,
+  time: 35000,
+  sixColors: 35000,
+  steady: 36000,
+  combo: 33000,
+  starter: 33500,
+  risk: 44500,
+  cool: 32500,
+  finale: 37000,
+};
+
+export function dailyThreeStar(modifierId?: string | null): number {
+  return DAILY_THREE_STAR[modifierId ?? ''] ?? DAILY_THREE_STAR.default;
+}
+
+/** 按固定词条生成当天目标；一星/二星保持固定，三星随词条校准 */
+export function dailyGoals(modifierId?: string | null): DailyGoal[] {
+  const third = dailyThreeStar(modifierId);
+  return [
+    { score: 10000, label: '本局达到 10,000 分' },
+    { score: 25000, label: '本局达到 25,000 分' },
+    { score: third, label: `本局达到 ${third.toLocaleString()} 分` },
+  ];
+}
+
+export const DAILY_GOALS: readonly DailyGoal[] = dailyGoals(null);
 
 /** 连续挑战的明日奖励按三天一轮展示，给菜单一个轻量的长期目标 */
 export const DAILY_REWARDS = ['徽章', '贴纸', '气泡框'] as const;
 
+/** 连续 7 天奖励：可领取一次，解锁专属主题 */
+export const STREAK_REWARD_DAYS = 7;
+
 export function nextDailyReward(streak: number): string {
   const index = Math.max(0, Math.floor(streak)) % DAILY_REWARDS.length;
   return DAILY_REWARDS[index];
+}
+
+export function streakRewardReady(state: DailyState): boolean {
+  return state.streak >= STREAK_REWARD_DAYS && state.claimedStreak < STREAK_REWARD_DAYS;
 }
 
 /** 每日挑战存档：只保留今天的最佳成绩和连续参与信息 */
@@ -30,6 +67,8 @@ export interface DailyState {
   todayBest: number;
   /** 今天达到的最高星级，0～3 */
   todayStars: number;
+  /** 已经领取过的连续奖励里程碑；7 表示 7 天奖励已领取 */
+  claimedStreak: number;
 }
 
 export const EMPTY_DAILY_STATE: DailyState = {
@@ -38,6 +77,7 @@ export const EMPTY_DAILY_STATE: DailyState = {
   totalDays: 0,
   todayBest: 0,
   todayStars: 0,
+  claimedStreak: 0,
 };
 
 /** 本地日期 key，按玩家设备时区计算，避免UTC跨天导致日期跳动 */
@@ -83,9 +123,9 @@ export function dailyChallenge(date = new Date()): DailyChallenge {
 }
 
 /** 按本局得分计算星级：达到几个目标就得几颗星 */
-export function dailyStars(score: number): number {
+export function dailyStars(score: number, goals: readonly DailyGoal[] = DAILY_GOALS): number {
   let stars = 0;
-  for (const goal of DAILY_GOALS) {
+  for (const goal of goals) {
     if (score >= goal.score) stars++;
   }
   return stars;
@@ -100,8 +140,9 @@ export function recordDailyResult(
   todayKey: string,
   yesterdayKey: string,
   score: number,
+  goals: readonly DailyGoal[] = DAILY_GOALS,
 ): DailyState {
-  const stars = dailyStars(score);
+  const stars = dailyStars(score, goals);
   const firstPlayToday = state.lastDate !== todayKey;
   const continued = state.lastDate === yesterdayKey;
   return {
@@ -110,7 +151,14 @@ export function recordDailyResult(
     totalDays: firstPlayToday ? state.totalDays + 1 : state.totalDays,
     todayBest: firstPlayToday ? Math.max(0, score) : Math.max(state.todayBest, score),
     todayStars: firstPlayToday ? stars : Math.max(state.todayStars, stars),
+    claimedStreak: state.claimedStreak,
   };
+}
+
+/** 领取连续 7 天奖励：标记已领取，返回新存档 */
+export function claimStreakReward(state: DailyState): DailyState {
+  if (!streakRewardReady(state)) return state;
+  return { ...state, claimedStreak: STREAK_REWARD_DAYS };
 }
 
 /** 解析本地存档；字段缺失或类型异常时回退，保证老存档和坏数据不会阻断游戏 */
@@ -126,6 +174,7 @@ export function parseDailyState(raw: string | null): DailyState {
       totalDays: numberOrZero(data.totalDays),
       todayBest: numberOrZero(data.todayBest),
       todayStars: Math.min(3, numberOrZero(data.todayStars)),
+      claimedStreak: numberOrZero(data.claimedStreak),
     };
   } catch {
     return { ...EMPTY_DAILY_STATE };

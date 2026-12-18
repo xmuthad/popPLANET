@@ -14,7 +14,8 @@ import { PopEngine, TurnResult } from '../assets/scripts/core/engine';
 import { MODIFIERS, Modifier, applyModifier, dailyModifier } from '../assets/scripts/core/modifiers';
 import { QuestTracker, grantQuestTimeBonus } from '../assets/scripts/core/quests';
 import { Rng } from '../assets/scripts/core/rng';
-import { dateKey } from '../assets/scripts/core/daily';
+import { dateKey, dailyThreeStar } from '../assets/scripts/core/daily';
+import { WEEKLY_RULES } from '../assets/scripts/core/weekly';
 
 type Strategy = 'greedy' | 'random';
 
@@ -466,6 +467,94 @@ function printDaily(): void {
 }
 
 printDaily();
+
+/** 每日三星线校准：同时看随机与贪心分布，保证三星率落在 10%–20% */
+function printStarCalibration(): void {
+  const lines = [30000, 32000, 34000, 36000, 40000, 45000, 50000];
+  const games = 80;
+  console.log(`\n### 每日三星线校准（每词条随机 / 贪心各 ${games} 局）\n`);
+  console.log(
+    `| 固定词条 | 随机 p50 / p75 / p90 | 贪心 p50 / p75 / p90 | 三星线 | 随机三星率 | 贪心三星率 | ` +
+    `${lines.map((line) => `${line / 1000}k`).join(' | ')} |`,
+  );
+  console.log(`| --- | --- | --- | --- | --- | --- | ${lines.map(() => '---').join(' | ')} |`);
+  const rng = new Rng(11);
+  const greedyRng = new Rng(12);
+  const pools: Array<Modifier | null> = [null, ...MODIFIERS];
+  const rates: number[][] = lines.map(() => []);
+  const randomRates: number[] = [];
+  const greedyRates: number[] = [];
+  for (const mod of pools) {
+    const cfg = applyModifier(timedCfg, mod);
+    const randomScores: number[] = [];
+    const greedyScores: number[] = [];
+    for (let seed = 1; seed <= games; seed++) {
+      const randomEngine = new PopEngine(cfg, seed * 7919, mod);
+      randomScores.push(playOne(randomEngine, 'random', rng).score);
+      const greedyEngine = new PopEngine(cfg, seed * 7919, mod);
+      greedyScores.push(playOne(greedyEngine, 'greedy', greedyRng).score);
+    }
+    randomScores.sort((a, b) => a - b);
+    greedyScores.sort((a, b) => a - b);
+    const goal = dailyThreeStar(mod?.id);
+    const randomRate = (100 * randomScores.filter((score) => score >= goal).length) / games;
+    const greedyRate = (100 * greedyScores.filter((score) => score >= goal).length) / games;
+    randomRates.push(randomRate);
+    greedyRates.push(greedyRate);
+    const row = lines.map((line) => {
+      const rate = (100 * randomScores.filter((score) => score >= line).length) / games;
+      rates[lines.indexOf(line)].push(rate);
+      return `${fmt(rate, 0)}%`;
+    });
+    console.log(
+      `| ${mod ? mod.name : '无词条'} | ${percentile(randomScores, 0.5)} / ` +
+      `${percentile(randomScores, 0.75)} / ${percentile(randomScores, 0.9)} | ` +
+      `${percentile(greedyScores, 0.5)} / ${percentile(greedyScores, 0.75)} / ` +
+      `${percentile(greedyScores, 0.9)} | ${goal.toLocaleString()} | ` +
+      `${fmt(randomRate, 0)}% | ${fmt(greedyRate, 0)}% | ${row.join(' | ')} |`,
+    );
+  }
+  console.log(
+    `\n各分数线（随机策略）的三星率范围：` +
+    lines.map((line, index) => {
+      const list = rates[index];
+      return `${line / 1000}k ${fmt(Math.min(...list), 0)}%–${fmt(Math.max(...list), 0)}%`;
+    }).join('，'),
+  );
+  console.log(
+    `\n按词条校准后的三星率：随机 ${fmt(Math.min(...randomRates), 0)}%–${fmt(Math.max(...randomRates), 0)}%，` +
+    `贪心 ${fmt(Math.min(...greedyRates), 0)}%–${fmt(Math.max(...greedyRates), 0)}%` +
+    `（验收目标：随机 10%–20%）`,
+  );
+}
+
+printStarCalibration();
+
+/** 每周规则校准：同一目标在 6 条规则下的达标率要接近，避免某周过难或过易 */
+function printWeeklyCalibration(): void {
+  const games = 60;
+  console.log(`\n### 每周规则分数分布（随机策略，每规则 ${games} 局）\n`);
+  console.log('| 规则 | p50 | p75 | p90 | 目标 | 达标率 |');
+  console.log('| --- | --- | --- | --- | --- | --- |');
+  const rng = new Rng(21);
+  for (const rule of WEEKLY_RULES) {
+    const cfg = rule.apply({ ...timedCfg });
+    const scores: number[] = [];
+    for (let seed = 1; seed <= games; seed++) {
+      const engine = new PopEngine(cfg, seed * 6151);
+      scores.push(playOne(engine, 'random', rng).score);
+    }
+    scores.sort((a, b) => a - b);
+    const target = rule.target;
+    const rate = (100 * scores.filter((score) => score >= target).length) / games;
+    console.log(
+      `| ${rule.name} | ${percentile(scores, 0.5)} | ${percentile(scores, 0.75)} | ` +
+      `${percentile(scores, 0.9)} | ${target.toLocaleString()} | ${fmt(rate, 0)}% |`,
+    );
+  }
+}
+
+printWeeklyCalibration();
 
 /** 解压玩法抽样：用简单策略跑一局，验证模式能推进、有得分、能结束 */
 function playArcade(

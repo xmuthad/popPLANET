@@ -25,6 +25,8 @@ export interface ActEffects {
   index: 1 | 2 | 3;
   colors: number;
   scoreFactor: number;
+  /** 起手大群加成倍率，第二幕用它抵消第六色造成的群变小 */
+  groupBonusFactor: number;
   energyFactor: number;
   spawnSpecial: boolean;
 }
@@ -91,7 +93,14 @@ export class PopEngine {
     this.mod = mod;
     this.rng = new Rng(seed);
     this.board = generateBoard(cfg.rows, cfg.cols, cfg.colors, cfg.minTap, this.rng);
-    this.act = { index: 1, colors: cfg.colors, scoreFactor: 1, energyFactor: 1, spawnSpecial: false };
+    this.act = {
+      index: 1,
+      colors: cfg.colors,
+      scoreFactor: 1,
+      groupBonusFactor: 1,
+      energyFactor: 1,
+      spawnSpecial: false,
+    };
     // 「开局蓄能」类词条直接在开局给一部分能量，省掉前几步的热身
     if (mod?.startEnergyRatio) {
       this.energy = Math.min(cfg.energyMax, Math.round(cfg.energyMax * mod.startEnergyRatio));
@@ -105,6 +114,7 @@ export class PopEngine {
       index: act.index,
       colors: act.colors,
       scoreFactor: act.scoreFactor,
+      groupBonusFactor: act.groupBonusFactor,
       energyFactor: act.energyFactor,
       spawnSpecial: act.spawnSpecial,
     };
@@ -143,6 +153,10 @@ export class PopEngine {
     if (this.state !== 'playing') return null;
 
     const cfg = this.activeCfg();
+    // 第二幕的「大群加成」只放大起手群，自动连锁仍按基础规则结算
+    const scoreCfg = this.act.groupBonusFactor !== 1
+      ? { ...cfg, scoreGroupBonus: cfg.scoreGroupBonus * this.act.groupBonusFactor }
+      : cfg;
     const group = findGroup(this.board, row, col);
     if (group.length < cfg.minTap) return null;
     const initialCount = group.length;
@@ -166,7 +180,7 @@ export class PopEngine {
       specialEnergy += specials * SPECIAL_ENERGY;
 
       removeCells(this.board, pending);
-      let points = scorePop(pending.length, chain, cfg, !isAuto);
+      let points = scorePop(pending.length, chain, scoreCfg, !isAuto);
       // 「巨群猎手」词条只放大玩家点掉的首群，不影响自动连锁
       if (!isAuto && this.mod?.bigGroupFactor && pending.length >= 5) {
         points = Math.round(points * this.mod.bigGroupFactor);
@@ -264,11 +278,12 @@ export class PopEngine {
       this.frenzyLeft = cfg.frenzyDuration;
     }
 
-    // 第三幕整体得分翻倍，暴走奖励分不参与；「终局爆发」词条在此之上再乘一次
+    // 幕倍率：第一幕轻微收敛、第二幕加压、第三幕整体翻倍；暴走奖励分不参与
     const finaleFactor = this.act.index === 3 && this.mod?.finaleFactor ? this.mod.finaleFactor : 1;
     const actFactor = this.act.scoreFactor * finaleFactor;
-    if (actFactor > 1) {
-      gained += Math.round(baseGained * (actFactor - 1));
+    if (actFactor !== 1) {
+      // 用整体相乘再取整，第一幕的 0.95 收敛也能按预期落到整数
+      gained = gained - baseGained + Math.round(baseGained * actFactor);
     }
 
     // 连击与狂热都体现在最终得分上；事件里保留基础分，供逐条飘字使用

@@ -410,7 +410,7 @@ console.log(
 );
 
 const greedySummary = printTable('greedy');
-printTable('random');
+const randomSummary = printTable('random');
 
 /** 词条抽样：每个词条单独跑一局，检查词条能形成明显不同的节奏 */
 function printModifiers(): void {
@@ -665,8 +665,23 @@ console.log(
 console.log(`- 单局时长：${fmt(greedySummary.secondsAvg)} 秒（目标 110–150 秒）`);
 console.log(
   `- 三幕得分占比：${greedySummary.actShare.map((value) => `${fmt(value, 0)}%`).join(' / ')}` +
-  `（第三幕目标 35%–50%，补时按普通倍率结算）`,
+  `（贪心）/ ${randomSummary.actShare.map((value) => `${fmt(value, 0)}%`).join(' / ')}（随机）` +
+  `，目标约 30% / 32% / 38%（第三幕 35%–50%，补时按普通倍率结算）`,
 );
+// 逐幕得分速率：第二幕必须不低于第一幕，否则玩家会觉得「更难但更慢」
+const rateOf = (s: Summary): [number, number, number] => {
+  const span = s.secondsAvg / 3;
+  return s.actShare.map((share, i) => (share / 100) * s.scoreAvg / Math.max(1, span)) as
+    [number, number, number];
+};
+for (const [name, s] of [['贪心', greedySummary], ['随机', randomSummary]] as const) {
+  const rate = rateOf(s);
+  const grow = rate[1] >= rate[0];
+  console.log(
+    `- 每幕得分速率（${name}，分/秒）：${rate.map((value) => fmt(value, 2)).join(' / ')}` +
+    ` → 第二幕${grow ? '≥' : '<'}第一幕${grow ? '（通过）' : '（不通过：这一幕在降速）'}`,
+  );
+}
 console.log(`- big 任务等待 p90：${greedySummary.bigWaitP90} 步`);
 
 // 大招保底：把能量上限调高到无法靠充能触发，验证换幕时仍会自动补发

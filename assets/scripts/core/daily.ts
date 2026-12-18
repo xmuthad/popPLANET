@@ -10,18 +10,18 @@ export interface DailyGoal {
  */
 export const DAILY_THREE_STAR: Readonly<Record<string, number>> = {
   default: 34000,
-  energy: 33000,
+  energy: 33200,
   bigGroup: 36000,
-  chain: 32000,
-  rainbow: 35000,
-  time: 35000,
-  sixColors: 35000,
-  steady: 36000,
-  combo: 33000,
-  starter: 33500,
-  risk: 44500,
-  cool: 32500,
-  finale: 37000,
+  chain: 33800,
+  rainbow: 34000,
+  time: 36700,
+  sixColors: 36500,
+  steady: 38000,
+  combo: 34200,
+  starter: 35000,
+  risk: 44700,
+  cool: 35000,
+  finale: 37500,
 };
 
 export function dailyThreeStar(modifierId?: string | null): number {

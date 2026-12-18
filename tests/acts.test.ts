@@ -15,27 +15,31 @@ describe('timedActAt 三幕节奏', () => {
     const first = timedActAt(0);
     expect(first.index).toBe(1);
     expect(first.colors).toBe(5);
-    expect(first.scoreFactor).toBe(1);
+    expect(first.scoreFactor).toBe(0.95);
+    expect(first.groupBonusFactor).toBe(1);
     expect(first.energyFactor).toBe(1);
     expect(first.spawnSpecial).toBe(false);
 
     expect(timedActAt(39.9).index).toBe(1);
   });
 
-  it('第二幕加入第六色制造压力，并小幅提高得分作为回报', () => {
+  it('第二幕加入第六色，用大群加成和更快充能抵消降速', () => {
     const second = timedActAt(40);
     expect(second.index).toBe(2);
     expect(second.colors).toBe(6);
-    expect(second.scoreFactor).toBe(1.25);
+    expect(second.scoreFactor).toBe(1.35);
+    expect(second.groupBonusFactor).toBe(2);
+    expect(second.energyFactor).toBe(1.25);
     expect(second.spawnSpecial).toBe(false);
     expect(timedActAt(79.9).index).toBe(2);
   });
 
-  it('第三幕得分能量双倍并刷新特殊泡泡', () => {
+  it('第三幕得分加成、能量双倍并刷新特殊泡泡', () => {
     const third = timedActAt(80);
     expect(third.index).toBe(3);
     expect(third.overtime).toBe(false);
-    expect(third.scoreFactor).toBe(2);
+    expect(third.scoreFactor).toBe(2.05);
+    expect(third.groupBonusFactor).toBe(1);
     expect(third.energyFactor).toBe(2);
     expect(third.spawnSpecial).toBe(true);
     expect(timedActAt(140).index).toBe(3);
@@ -46,6 +50,7 @@ describe('timedActAt 三幕节奏', () => {
     expect(overtime.index).toBe(3);
     expect(overtime.overtime).toBe(true);
     expect(overtime.scoreFactor).toBe(1);
+    expect(overtime.groupBonusFactor).toBe(1);
     expect(overtime.energyFactor).toBe(1);
     expect(overtime.short).toBe('加时赛');
 
@@ -71,11 +76,27 @@ describe('timedActAt 三幕节奏', () => {
 });
 
 describe('引擎应用三幕效果', () => {
-  it('第三幕基础得分翻倍', () => {
+  it('第一幕得分轻微收敛 5%', () => {
+    const engine = new PopEngine(small, 1);
+    engine.setAct(timedActAt(0));
+    engine.load([1, 1, 1, 4, 5, 6, 7, 8, 9]);
+    // 3 连基础分 10 × (3 + 8) = 110，第一幕 ×0.95 = 105
+    expect(engine.tap(0, 0)!.score).toBe(105);
+  });
+
+  it('第二幕起手大群加成翻倍，自动连锁不重复放大', () => {
+    const engine = new PopEngine(small, 1);
+    engine.setAct(timedActAt(40));
+    engine.load([1, 1, 1, 4, 5, 6, 7, 8, 9]);
+    // 3 连：10 × (3 + 16) = 190，再乘第二幕 1.35 → 257
+    expect(engine.tap(0, 0)!.score).toBe(257);
+  });
+
+  it('第三幕整体得分翻倍', () => {
     const engine = new PopEngine(small, 1);
     engine.setAct(timedActAt(80));
     engine.load([3, 4, 5, 1, 2, 2, 6, 7, 8]);
-    expect(engine.tap(1, 1)!.score).toBe(40);
+    expect(engine.tap(1, 1)!.score).toBe(41);
   });
 
   it('第三幕能量获取双倍，且上限同步放大', () => {

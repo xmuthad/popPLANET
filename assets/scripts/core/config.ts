@@ -160,6 +160,8 @@ export interface TimedAct {
   colors: number;
   /** 本幕得分倍率 */
   scoreFactor: number;
+  /** 本幕起手大群的额外加成倍率：第二幕用大群奖励对冲第六色带来的停滞 */
+  groupBonusFactor: number;
   /** 本幕能量获取倍率 */
   energyFactor: number;
   /** 本幕是否刷新特殊泡泡 */
@@ -178,6 +180,7 @@ interface ActSpec {
   end: number;
   addColors: number;
   scoreFactor: number;
+  groupBonusFactor: number;
   energyFactor: number;
   spawnSpecial: boolean;
   hint: string;
@@ -192,7 +195,9 @@ const ACT_SPECS: readonly ActSpec[] = [
     start: 0,
     end: 40,
     addColors: 0,
-    scoreFactor: 1,
+    // 五色群更大、效率天然偏高；轻压 5% 让第二幕在每秒得分上真正形成「加压」
+    scoreFactor: 0.95,
+    groupBonusFactor: 1,
     energyFactor: 1,
     spawnSpecial: false,
     hint: '五色热身，先进入心流',
@@ -204,10 +209,12 @@ const ACT_SPECS: readonly ActSpec[] = [
     start: 40,
     end: 80,
     addColors: 1,
-    scoreFactor: 1.25,
-    energyFactor: 1,
+    // 第六色让可消群变小，用「大群额外加分 + 得分/充能小幅提速」把节奏顶回去
+    scoreFactor: 1.35,
+    groupBonusFactor: 2,
+    energyFactor: 1.25,
     spawnSpecial: false,
-    hint: '第六色加入，节奏加快，得分小幅提升',
+    hint: '第六色加入，大群额外加分、充能提速',
   },
   {
     index: 3,
@@ -216,10 +223,11 @@ const ACT_SPECS: readonly ActSpec[] = [
     start: 80,
     end: 120,
     addColors: 1,
-    scoreFactor: 2,
+    scoreFactor: 2.05,
+    groupBonusFactor: 1,
     energyFactor: 2,
     spawnSpecial: true,
-    hint: '得分与能量双倍，特殊泡泡登场',
+    hint: '得分 ×2.05、能量双倍，特殊泡泡登场',
   },
 ];
 
@@ -247,6 +255,7 @@ export function timedActAt(
     end: spec.end * scale,
     colors: Math.min(ACT_COLOR_CAP, baseColors + spec.addColors),
     scoreFactor: overtime ? 1 : spec.scoreFactor,
+    groupBonusFactor: overtime ? 1 : spec.groupBonusFactor,
     energyFactor: overtime ? 1 : spec.energyFactor,
     spawnSpecial: spec.spawnSpecial,
     overtime,
